@@ -140,23 +140,32 @@ host.style.minInlineSize = '0';
 host.style.maxInlineSize = '100%';
 const shadowRoot = host.attachShadow({ mode: 'open' });
 const composerSelector = 'rich-textarea [contenteditable="true"], [contenteditable="true"][role="textbox"]';
+const composerAreaSelector = 'input-area-v2, input-area';
+const layoutBoundarySelector = `${composerAreaSelector}, chat-window, main, [role="main"]`;
+let mountedComposer: Element | null = null;
 let mounted = false;
 
 function syncMount() {
+  if (host.isConnected && mountedComposer?.isConnected) return;
+
   const composer = document.querySelector(composerSelector);
-  let anchor = composer?.closest('input-area-v2, input-area') ?? composer?.closest('rich-textarea') ?? composer;
-  if (!anchor) {
+  if (!composer) {
+    mountedComposer = null;
     host.remove();
     return;
   }
+
+  let anchor = composer.closest(composerAreaSelector) ?? composer.closest('rich-textarea') ?? composer;
+  const boundary = anchor.parentElement?.closest(layoutBoundarySelector) ?? document.body;
   // Keep the host above the composer and out of flex rows and grids that size its controls.
-  while (anchor.parentElement && anchor.parentElement !== document.body) {
+  while (anchor.parentElement && anchor.parentElement !== boundary) {
     const layout = getComputedStyle(anchor.parentElement);
     const horizontalFlex = (layout.display === 'flex' || layout.display === 'inline-flex') && layout.flexDirection.startsWith('row');
     if (!horizontalFlex && !['grid', 'inline-grid', 'contents'].includes(layout.display)) break;
     anchor = anchor.parentElement;
   }
   if (anchor.previousElementSibling !== host) anchor.before(host);
+  mountedComposer = composer;
   if (!mounted) {
     mountWidget(shadowRoot, store);
     mounted = true;

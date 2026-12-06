@@ -74,6 +74,12 @@ describe('GeminiAdapter', () => {
     expect(adapter.parse('batchexecute', 'not a batch', timestamp)).toEqual({ turns: [] });
   });
 
+  it('ignores turn identities without usage metadata in ordinary mutation RPCs', () => {
+    const title = frame([null, ['c_abc', 'r_def'], 'Updated title'], 'MUAZcd');
+    const feedback = frame({ result: identity }, 'feedback');
+    expect(adapter.parse('batchexecute', `${title}${feedback}`, timestamp)).toEqual({ turns: [] });
+  });
+
   it('reads compute windows by unit in qpEbW with exact percentage and millisecond reset times', () => {
     const quota = frame([[
       [[1, 2], 2, 0, [1_800_518_400]],
@@ -97,8 +103,15 @@ describe('GeminiAdapter', () => {
     expect(adapter.parse('batchexecute', frame([[[[1, 2], 9, 10, [1_800_000_020]]]], 'qpEbW'), timestamp).quota).toBeNull();
   });
 
-  it('withholds a five-hour readout when the reported reset exceeds the five-hour window', () => {
-    const quota = frame([[[[1, 2], 1, 22, [1_800_021_600]], [[1, 2], 2, 28, [1_800_000_020]]]], 'qpEbW');
+  it('retains a five-hour quota when the local clock is 90 seconds behind', () => {
+    const quota = frame([[[[1, 2], 1, 22, [1_800_018_090]]]], 'qpEbW');
+    expect(adapter.parse('batchexecute', quota, timestamp).quota).toEqual({
+      window5h: { percentUsed: 22, resetAt: 1_800_018_090_000 },
+    });
+  });
+
+  it('withholds a five-hour readout when the reported reset exceeds the six-hour tolerance', () => {
+    const quota = frame([[[[1, 2], 1, 22, [1_800_021_601]], [[1, 2], 2, 28, [1_800_000_020]]]], 'qpEbW');
     expect(adapter.parse('batchexecute', quota, timestamp).quota).toEqual({
       weekly: { percentUsed: 28, resetAt: 1_800_000_020_000 },
     });
@@ -119,8 +132,7 @@ describe('GeminiAdapter', () => {
   it.each([
     ['StreamGenerate', `)]}'\n53\n[["wrb.fr"]]`, /frame 1/i],
     ['StreamGenerate', frame([null, ['c_abc', 'r_def'], 'text only']), /usageMetadata/],
-    ['batchexecute', frame([null, ['c_abc', 'r_def'], 'text only'], 'rpc'), /usageMetadata/],
-    ['batchexecute', frame({ result: identity }, 'rpc'), /usageMetadata/],
+    ['batchexecute', frame({ ...identity, usageMetadata: null }, 'usage'), /usageMetadata/],
     ['StreamGenerate', frame({ ...identity, usageMetadata: { candidatesTokenCount: 7 } }), /promptTokenCount/],
     ['StreamGenerate', frame({ ...identity, usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 20, totalTokenCount: 120 } }), /thoughtsTokenCount/],
     ['StreamGenerate', frame({ conversationId: 'abc', responseId: 'r_def', usageMetadata: {

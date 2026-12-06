@@ -7,7 +7,7 @@ type WireContext = {
   model?: unknown;
   contextLimit?: unknown;
 };
-type UsageRecord = { kind: 'usage'; metadata: unknown; context: WireContext };
+type UsageRecord = { metadata: unknown; context: WireContext };
 
 export const GEMINI_ORIGIN = 'https://gemini.google.com';
 const quotaRpc = 'qpEbW';
@@ -68,20 +68,11 @@ export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
 
           const inherited = streamContext;
           if (stream) streamContext = readContext(payload, inherited);
-          let generation = false;
-          let hasUsage = false;
+          // Batch mutations can echo turn IDs. Only usageMetadata identifies accounting data.
           for (const record of scanPayload(payload, inherited)) {
             confirmed = true;
-            if (record.kind === 'generation') {
-              generation = true;
-              continue;
-            }
             const { conversationId, turnId } = turnIdentity(record.context);
             records.set(`${conversationId}:${turnId}`, record);
-            hasUsage = true;
-          }
-          if (!stream && generation && !hasUsage) {
-            throw new Error('Generation RPC is missing usageMetadata');
           }
         }
       }
@@ -157,8 +148,8 @@ function readQuota(payload: unknown, timestamp: number): CapturedQuota {
     if (seconds === 0) continue;
     const resetAt = seconds * 1000 + Math.floor(nanos / 1_000_000);
     if (resetAt > 8_640_000_000_000_000) throw new Error(`qpEbW ${window} has an invalid reset timestamp`);
-    // A reset farther away cannot be a five-hour window, even if the unit changes upstream.
-    if (window === 'window5h' && resetAt - timestamp > 5 * 3_600_000) continue;
+    // Allow an hour of clock skew when comparing the server reset to the local clock.
+    if (window === 'window5h' && resetAt - timestamp > 6 * 3_600_000) continue;
     quota[window] = { percentUsed, resetAt };
   }
   return quota.window5h || quota.weekly ? quota : null;
@@ -267,21 +258,14 @@ function mergeContext(parent: WireContext, own: WireContext): WireContext {
   return { ...parent, ...own };
 }
 
-function* scanPayload(node: unknown, parent: WireContext): Generator<UsageRecord | { kind: 'generation' }> {
+function* scanPayload(node: unknown, parent: WireContext): Generator<UsageRecord> {
   const context = readContext(node, parent);
   if (Array.isArray(node)) {
-    if (context !== parent && context.turnId !== undefined) yield { kind: 'generation' };
     for (const child of node) yield* scanPayload(child, context);
   } else if (isRecord(node)) {
     if (Object.hasOwn(node, 'usageMetadata')) {
-      yield { kind: 'usage', metadata: node.usageMetadata, context };
+      yield { metadata: node.usageMetadata, context };
     } else {
-      const turnId = node.turnId ?? node.responseId;
-      const model = node.modelVersion ?? node.model;
-      if (typeof node.conversationId === 'string' && typeof turnId === 'string' &&
-          (turnId.startsWith('r_') || (typeof model === 'string' && /^(?:models\/)?gemini-/.test(model)))) {
-        yield { kind: 'generation' };
-      }
       for (const [key, child] of Object.entries(node)) {
         if (key !== 'candidates' && key !== 'content' && key !== 'text') yield* scanPayload(child, context);
       }
