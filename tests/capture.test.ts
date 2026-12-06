@@ -136,8 +136,12 @@ describe('RPC debug diagnostics', () => {
   it('logs one redacted structural summary for generation and for quota', async () => {
     const page = await loadPage('1');
     const resetSeconds = Math.floor(Date.now() / 1000) + 3600;
+    const rows = [
+      [[1, 2], 1, 31.385, [resetSeconds, 123_456_789]],
+      [[987_654_321, 7, 'private quota kind'], 9, '72', [resetSeconds], 'private quota note'],
+    ];
     const quotaWire = JSON.stringify([['wrb.fr', 'private-batch-rpc', null],
-      ['wrb.fr', 'qpEbW', JSON.stringify([[[[1, 2], 1, 31.385, [resetSeconds]]]])]]);
+      ['wrb.fr', 'qpEbW', JSON.stringify([rows])]]);
     await expect(page.capture(endpoint, generationWire)).resolves.toMatchObject({ type: 'usage' });
     await expect(page.capture(quotaEndpoint, quotaWire)).resolves.toMatchObject({ type: 'quota' });
 
@@ -148,15 +152,44 @@ describe('RPC debug diagnostics', () => {
         promptTokenCount: { type: 'number' }, thoughtsTokenCount: { type: 'number' }, candidatesTokenCount: { type: 'number' },
       } },
     } }] });
-    expect(quota).toMatchObject({ rpc: 'qpEbW', samples: [{ type: 'array', length: 1, items: [
-      { type: 'array', length: 1, items: [{ type: 'array', length: 4, items: [
-        { type: 'array', length: 2 }, { type: 'number' }, { type: 'number' }, { type: 'array', length: 1 },
-      ] }] },
+    expect(quota).toEqual({ rpc: 'qpEbW', samples: [{ type: 'array', length: 1, items: [
+      { type: 'array', length: 2, items: [
+        { type: 'array', length: 4, items: [
+          { type: 'array', length: 2, items: [{ type: 'number' }, { type: 'number', value: 2 }] },
+          { type: 'number', value: 1 }, { type: 'number', value: 31.385 },
+          { type: 'array', length: 2, items: [
+            { type: 'number', value: resetSeconds }, { type: 'number', value: 123_456_789 },
+          ] },
+        ] },
+        { type: 'array', length: 5, items: [
+          { type: 'array', length: 3, items: [{ type: 'number' }, { type: 'number', value: 7 }, { type: 'string' }] },
+          { type: 'number', value: 9 }, { type: 'string' },
+          { type: 'array', length: 1, items: [{ type: 'number', value: resetSeconds }] }, { type: 'string' },
+        ] },
+      ] },
     ] }] });
     const logged = JSON.stringify(page.log.mock.calls);
-    for (const secret of ['private', origin, 'gemini-3.8-flash', '13579', '86420', '64280', '2468', '31.385', String(resetSeconds)]) {
+    for (const secret of ['private', origin, 'gemini-3.8-flash', '"2468"']) {
       expect(logged).not.toContain(secret);
     }
+    expect(JSON.stringify(generation)).not.toMatch(/13579|86420|64280/);
+  });
+
+  it('describes allowlisted generation fields in late array slots', async () => {
+    const page = await loadPage('1');
+    const quotaLikeRows = [[[null, 2], 1, 57.625, [1_912_345_678]]];
+    const payload = [quotaLikeRows, ...Array.from({ length: 4 }, () => Array(20).fill('private filler')),
+      ...Array(16).fill(null), { result: generationPayload }];
+    const wire = JSON.stringify([['wrb.fr', null, JSON.stringify(payload)]]);
+    await expect(page.capture(endpoint, wire)).resolves.toMatchObject({ type: 'usage' });
+
+    expect(page.log).toHaveBeenCalledTimes(1);
+    const summary = page.log.mock.calls[0]?.[1];
+    const fields = 'samples.0.items.21.fields.result.fields';
+    expect(summary).toHaveProperty(`${fields}.usageMetadata.fields.promptTokenCount`, { type: 'number' });
+    expect(summary).toHaveProperty(`${fields}.text`, { type: 'string' });
+    expect(summary).toHaveProperty('samples.0.items.0.items.0.items.2', { type: 'number' });
+    expect(JSON.stringify(summary)).not.toMatch(/private|13579/);
   });
 
   it('stops logging after the flag is removed', async () => {
@@ -181,7 +214,7 @@ describe('RPC debug diagnostics', () => {
     await page.capture(endpoint, JSON.stringify(frames));
     const summaries = page.log.mock.calls.map(([, summary]) => summary);
     expect(summaries).toMatchObject([{ samples: [{ type: 'array', length: 1 }, { type: 'object', fields: {
-      candidates: { type: 'array', length: 100, items: Array(8).fill({ type: 'string' }) },
+      candidates: { type: 'array', length: 100, items: Array(24).fill({ type: 'string' }) },
     } }] }]);
   });
 
