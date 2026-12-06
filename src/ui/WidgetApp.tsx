@@ -1,20 +1,94 @@
-import { useEffect, useRef, useState } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { ArcGauge } from './components/ArcGauge';
 import { BurnChart } from './components/BurnChart';
-import { ContextBreakdown } from './components/ContextBreakdown';
+import { GeminiCat, type CatAction } from './components/GeminiCat';
 import { PlanPopover } from './components/PlanPopover';
 import {
-  computePaybackSummary,
+  formatExactTokens,
+  formatPercent,
   formatTokens,
   formatUsd,
-  getContextSeverity,
   getErrorGuidance,
+  type ContextSeverity,
 } from './format';
+import { LIQUID_LENS_MAP_URI } from './liquidGlassFilter';
 import {
   applyPlanUpdate,
   useWidgetSnapshot,
   type MountWidgetStore,
 } from './storeAdapter';
 import { useAnimatedNumber } from './useAnimatedNumber';
+
+type TimeScope = 'turn' | 'day' | 'month';
+type SegmentKey = 'input' | 'thinking' | 'output';
+
+type DockPosition =
+  | { mode: 'sill'; offsetX: number }
+  | { mode: 'floating'; x: number; y: number };
+
+interface UserPrefs {
+  autoRoam: boolean;
+  warnPct: number;
+  dangerPct: number;
+}
+
+const POS_STORAGE_KEY = 'gtl-dock-pos-v2';
+const PREFS_STORAGE_KEY = 'gtl-prefs-v2';
+
+const DEFAULT_POS: DockPosition = { mode: 'sill', offsetX: -12 };
+const DEFAULT_PREFS: UserPrefs = { autoRoam: true, warnPct: 75, dangerPct: 90 };
+
+function loadDockPos(): DockPosition {
+  try {
+    const raw = localStorage.getItem(POS_STORAGE_KEY);
+    if (!raw) return DEFAULT_POS;
+    const parsed = JSON.parse(raw) as DockPosition;
+    if (parsed.mode === 'sill' && Number.isFinite(parsed.offsetX)) {
+      return parsed;
+    }
+    if (
+      parsed.mode === 'floating' &&
+      Number.isFinite(parsed.x) &&
+      Number.isFinite(parsed.y)
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return DEFAULT_POS;
+}
+
+function loadPrefs(): UserPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    const parsed = JSON.parse(raw) as Partial<UserPrefs>;
+    return {
+      autoRoam: typeof parsed.autoRoam === 'boolean' ? parsed.autoRoam : true,
+      warnPct:
+        typeof parsed.warnPct === 'number' &&
+        parsed.warnPct >= 40 &&
+        parsed.warnPct <= 90
+          ? parsed.warnPct
+          : 75,
+      dangerPct:
+        typeof parsed.dangerPct === 'number' &&
+        parsed.dangerPct >= 60 &&
+        parsed.dangerPct <= 99
+          ? parsed.dangerPct
+          : 90,
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
 
 interface WidgetAppProps {
   store: MountWidgetStore;
@@ -47,7 +121,6 @@ function detectHostTheme(): 'dark' | 'light' {
     return 'light';
   }
 
-  // Fallback: inspect computed body background luminance
   if (body && typeof getComputedStyle === 'function') {
     const bg = getComputedStyle(body).backgroundColor;
     const match = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
@@ -78,23 +151,207 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const snapshot = useWidgetSnapshot(store);
 
   const [theme, setTheme] = useState<'dark' | 'light'>(() => detectHostTheme());
+  const [scope, setScope] = useState<TimeScope>('turn');
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [hoveredSeg, setHoveredSeg] = useState<SegmentKey | null>(null);
   const [localLimitOverride, setLocalLimitOverride] = useState<number | null>(
     null,
   );
 
+  // Pet state machine
+  const [dockPos, setDockPos] = useState<DockPosition>(() => loadDockPos());
+  const [prefs, setPrefs] = useState<UserPrefs>(() => loadPrefs());
+  const [isDragging, setIsDragging] = useState(false);
+  const [isHoveringPet, setIsHoveringPet] = useState(false);
+  const [catAction, setCatAction] = useState<CatAction>('stand');
+  const [catFacing, setCatFacing] = useState<'left' | 'right'>('right');
+  const [catFrame, setCatFrame] = useState(0);
+
   const hoverTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const didDragRef = useRef(false);
+  const dockPosRef = useRef(dockPos);
+  dockPosRef.current = dockPos;
 
   const isOpen = pinnedOpen || hoverOpen;
   const isError = snapshot.status.state === 'error';
 
-  const animatedMonthCost = useAnimatedNumber(snapshot.monthToDateCostUsd, 480);
+  const lastTurn = snapshot.conversation?.lastTurn ?? null;
+  const turnTotal = lastTurn
+    ? lastTurn.inputTokens + lastTurn.thinkingTokens + lastTurn.outputTokens
+    : 0;
 
-  // Sync host theme changes (Gemini toggles dark/light class or data-theme on html/body)
+  // Trigger a happy jump whenever a new turn arrives!
+  const prevTurnIdRef = useRef<string | null>(lastTurn?.turnId ?? null);
+  useEffect(() => {
+    const id = lastTurn?.turnId ?? null;
+    if (id && prevTurnIdRef.current && id !== prevTurnIdRef.current) {
+      setCatAction('jump');
+      const t = window.setTimeout(() => setCatAction('stand'), 900);
+      prevTurnIdRef.current = id;
+      return () => clearTimeout(t);
+    }
+    prevTurnIdRef.current = id;
+  }, [lastTurn?.turnId]);
+
+  const todayBucket =
+    snapshot.rolling7d.buckets.length > 0
+      ? snapshot.rolling7d.buckets[snapshot.rolling7d.buckets.length - 1]
+      : null;
+  const todayTokens = todayBucket?.totalTokens ?? 0;
+  const todayUsd = todayBucket?.totalCostUsd ?? 0;
+
+  const animatedTurnTokens = useAnimatedNumber(turnTotal, 460);
+  const animatedTodayTokens = useAnimatedNumber(todayTokens, 460);
+  const animatedTurnUsd = useAnimatedNumber(lastTurn?.costUsd ?? 0, 460);
+  const animatedTodayUsd = useAnimatedNumber(todayUsd, 460);
+  const animatedMonthUsd = useAnimatedNumber(snapshot.monthToDateCostUsd, 460);
+  const animated7dTokens = useAnimatedNumber(snapshot.rolling7d.totalTokens, 460);
+
+  const rate5hTokensPerHr = snapshot.rolling5h.totalTokens / 5;
+  const rate5hUsdPerHr = snapshot.rolling5h.totalCostUsd / 5;
+
+  // Sprite frame ticker (faster when walking/dragging, gentle when resting)
+  useEffect(() => {
+    const intervalMs =
+      isDragging || catAction === 'walk' ? 210 : 750;
+    const id = window.setInterval(() => {
+      setCatFrame((f) => (f === 0 ? 1 : 0));
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [catAction, isDragging]);
+
+  // Autonomous pixel pet AI: walks left/right along the composer sill, sits, stretches, jumps, naps
+  useEffect(() => {
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (
+      reducedMotion ||
+      !prefs.autoRoam ||
+      isDragging ||
+      isOpen ||
+      isHoveringPet ||
+      snapshot.status.state !== 'live' ||
+      dockPosRef.current.mode !== 'sill'
+    ) {
+      if (!isDragging && catAction === 'walk') {
+        setCatAction('stand');
+      }
+      return;
+    }
+
+    let rafId = 0;
+    let timerId = 0;
+    let cancelled = false;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const roll = Math.random();
+
+      if (roll < 0.48) {
+        // Walk to a new spot along the chat bar sill
+        const rootWidth = rootRef.current?.getBoundingClientRect().width ?? 520;
+        const maxLeft = -Math.max(40, rootWidth - 68);
+        const startX =
+          dockPosRef.current.mode === 'sill' ? dockPosRef.current.offsetX : -12;
+        const targetX = Math.round(maxLeft * (0.04 + Math.random() * 0.88));
+        const dist = targetX - startX;
+
+        if (Math.abs(dist) < 22) {
+          setCatAction('sit');
+          timerId = window.setTimeout(scheduleNext, 2200 + Math.random() * 2000);
+          return;
+        }
+
+        setCatFacing(dist < 0 ? 'left' : 'right');
+        setCatAction('walk');
+
+        const speedPxPerSec = 52;
+        const durationMs = Math.max(700, (Math.abs(dist) / speedPxPerSec) * 1000);
+        const startTime = performance.now();
+
+        const step = (now: number) => {
+          if (cancelled) return;
+          const t = Math.min(1, (now - startTime) / durationMs);
+          const nextX = Math.round(startX + dist * t);
+          setDockPos({ mode: 'sill', offsetX: nextX });
+
+          if (t < 1) {
+            rafId = requestAnimationFrame(step);
+          } else {
+            const after = Math.random();
+            setCatAction(after < 0.5 ? 'sit' : 'stand');
+            timerId = window.setTimeout(
+              scheduleNext,
+              2000 + Math.random() * 2600,
+            );
+          }
+        };
+        rafId = requestAnimationFrame(step);
+      } else if (roll < 0.65) {
+        setCatAction('sit');
+        timerId = window.setTimeout(scheduleNext, 2400 + Math.random() * 2200);
+      } else if (roll < 0.78) {
+        setCatAction('stretch');
+        timerId = window.setTimeout(scheduleNext, 1600 + Math.random() * 800);
+      } else if (roll < 0.89) {
+        setCatAction('jump');
+        timerId = window.setTimeout(() => {
+          if (!cancelled) {
+            setCatAction('stand');
+            timerId = window.setTimeout(scheduleNext, 1600 + Math.random() * 1400);
+          }
+        }, 720);
+      } else {
+        setCatAction('sleep');
+        timerId = window.setTimeout(scheduleNext, 3400 + Math.random() * 2800);
+      }
+    };
+
+    timerId = window.setTimeout(scheduleNext, 1600);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      clearTimeout(timerId);
+    };
+  }, [
+    prefs.autoRoam,
+    isDragging,
+    isOpen,
+    isHoveringPet,
+    snapshot.status.state,
+    dockPos.mode,
+  ]);
+
+  // Persist dock position (only when not actively mid-walk to avoid spamming storage)
+  useEffect(() => {
+    if (catAction === 'walk' || isDragging) return;
+    try {
+      localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(dockPos));
+    } catch {
+      // ignore
+    }
+  }, [dockPos, catAction, isDragging]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }, [prefs]);
+
   useEffect(() => {
     const sync = () => setTheme(detectHostTheme());
     sync();
@@ -123,7 +380,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     };
   }, []);
 
-  // Close on Escape or outside click
   useEffect(() => {
     if (!isOpen) return;
 
@@ -132,6 +388,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
         setPinnedOpen(false);
         setHoverOpen(false);
         setPlanOpen(false);
+        setPrefsOpen(false);
       }
     };
 
@@ -141,6 +398,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
         setPinnedOpen(false);
         setHoverOpen(false);
         setPlanOpen(false);
+        setPrefsOpen(false);
       }
     };
 
@@ -152,7 +410,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     };
   }, [isOpen, shadowRoot]);
 
-  // Clear timers on unmount
   useEffect(() => {
     return () => {
       if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current);
@@ -160,7 +417,92 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     };
   }, []);
 
+  // Drag handler: pick up the cat (kicks legs!), slide on sill or free-float anywhere, magnetic snap back
+  const handleCatPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    const anchorEl = anchorRef.current;
+    const rootEl = rootRef.current;
+    if (!anchorEl || !rootEl) return;
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const startAnchorRect = anchorEl.getBoundingClientRect();
+    const startPos = dockPosRef.current;
+
+    didDragRef.current = false;
+    let activeDrag = false;
+    let lastClientX = startClientX;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startClientX;
+      const dy = ev.clientY - startClientY;
+
+      if (!activeDrag && Math.hypot(dx, dy) > 5) {
+        activeDrag = true;
+        didDragRef.current = true;
+        setIsDragging(true);
+        setCatAction('drag');
+        setHoverOpen(false);
+      }
+      if (!activeDrag) return;
+
+      if (Math.abs(ev.clientX - lastClientX) > 2) {
+        setCatFacing(ev.clientX < lastClientX ? 'left' : 'right');
+        lastClientX = ev.clientX;
+      }
+
+      const currentRootRect = rootEl.getBoundingClientRect();
+      const targetLeft = startAnchorRect.left + dx;
+      const targetTop = startAnchorRect.top + dy;
+      const distFromSillY = Math.abs(
+        targetTop + startAnchorRect.height - currentRootRect.bottom,
+      );
+
+      const withinSillX =
+        targetLeft + startAnchorRect.width >= currentRootRect.left - 24 &&
+        targetLeft <= currentRootRect.right + 24;
+
+      if (distFromSillY <= 44 && withinSillX) {
+        const baseRight = currentRootRect.right - 4;
+        const maxLeftSlide = -(currentRootRect.width - startAnchorRect.width - 8);
+        const rawOffsetX =
+          startPos.mode === 'sill'
+            ? startPos.offsetX + dx
+            : targetLeft + startAnchorRect.width - baseRight;
+        const clampedOffset = Math.min(0, Math.max(maxLeftSlide, rawOffsetX));
+        setDockPos({ mode: 'sill', offsetX: Math.round(clampedOffset) });
+      } else {
+        const maxX = Math.max(8, window.innerWidth - startAnchorRect.width - 8);
+        const maxY = Math.max(8, window.innerHeight - startAnchorRect.height - 8);
+        const clampedX = Math.min(maxX, Math.max(8, targetLeft));
+        const clampedY = Math.min(maxY, Math.max(8, targetTop));
+        setDockPos({
+          mode: 'floating',
+          x: Math.round(clampedX),
+          y: Math.round(clampedY),
+        });
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (activeDrag) {
+        setIsDragging(false);
+        setCatAction('stand');
+        window.setTimeout(() => {
+          didDragRef.current = false;
+        }, 60);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   const handleMouseEnter = () => {
+    setIsHoveringPet(true);
+    if (isDragging) return;
     if (closeTimerRef.current !== null) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
@@ -168,11 +510,12 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     if (!pinnedOpen && !hoverOpen) {
       hoverTimerRef.current = window.setTimeout(() => {
         setHoverOpen(true);
-      }, 130);
+      }, 160);
     }
   };
 
   const handleMouseLeave = () => {
+    setIsHoveringPet(false);
     if (hoverTimerRef.current !== null) {
       clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
@@ -181,15 +524,28 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       closeTimerRef.current = window.setTimeout(() => {
         setHoverOpen(false);
         setPlanOpen(false);
-      }, 220);
+        setPrefsOpen(false);
+      }, 240);
     }
   };
 
-  const handleCapsuleClick = () => {
+  const handleCardMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+    const el = cardRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * 100;
+    const y = ((e.clientY - rect.top) / rect.height) * 100;
+    el.style.setProperty('--mx', `${x.toFixed(1)}%`);
+    el.style.setProperty('--my', `${y.toFixed(1)}%`);
+  };
+
+  const handleCatClick = () => {
+    if (didDragRef.current) return;
     if (pinnedOpen) {
       setPinnedOpen(false);
       setHoverOpen(false);
       setPlanOpen(false);
+      setPrefsOpen(false);
     } else {
       setPinnedOpen(true);
     }
@@ -200,18 +556,61 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     applyPlanUpdate(store, limit, monthlyUsd);
   };
 
-  // Derive context bar metrics
   const effectiveLimit =
     snapshot.conversation?.contextLimit ?? localLimitOverride;
-  const lastTurn = snapshot.conversation?.lastTurn ?? null;
-  const turnTotal = lastTurn
-    ? lastTurn.inputTokens + lastTurn.thinkingTokens + lastTurn.outputTokens
-    : 0;
   const contextRatio =
     effectiveLimit && effectiveLimit > 0 && turnTotal > 0
       ? turnTotal / effectiveLimit
       : null;
-  const severity = isError ? 'danger' : getContextSeverity(contextRatio);
+
+  const evalSeverity = (pct: number | null): ContextSeverity => {
+    if (pct === null || !Number.isFinite(pct)) return 'normal';
+    if (pct >= prefs.dangerPct) return 'danger';
+    if (pct >= prefs.warnPct) return 'amber';
+    return 'normal';
+  };
+
+  const contextPct = contextRatio !== null ? contextRatio * 100 : null;
+  const q5hPct = snapshot.quota?.window5h?.percentUsed ?? null;
+  const q7dPct = snapshot.quota?.weekly?.percentUsed ?? null;
+
+  const highestPct = Math.max(contextPct ?? 0, q5hPct ?? 0, q7dPct ?? 0);
+  const overallSeverity: ContextSeverity = isError
+    ? 'danger'
+    : evalSeverity(highestPct > 0 ? highestPct : null);
+  const contextSeverity: ContextSeverity = isError
+    ? 'danger'
+    : evalSeverity(contextPct);
+
+  const alertMessage =
+    overallSeverity === 'normal' || isError
+      ? null
+      : contextPct !== null && contextPct >= prefs.warnPct
+        ? `上下文已达 ${Math.round(contextPct)}%，建议适时新开会话`
+        : q5hPct !== null && q5hPct >= prefs.warnPct
+          ? `5小时限额已用 ${Math.round(q5hPct)}%，注意控制节奏`
+          : q7dPct !== null && q7dPct >= prefs.warnPct
+            ? `周限额已用 ${Math.round(q7dPct)}%，已接近预警线`
+            : null;
+
+  const remainingTokens =
+    effectiveLimit && effectiveLimit > turnTotal
+      ? effectiveLimit - turnTotal
+      : 0;
+  const estRemainingTurns =
+    effectiveLimit && turnTotal > 0
+      ? Math.max(0, Math.floor(remainingTokens / turnTotal))
+      : null;
+  const thinkingShare =
+    lastTurn && turnTotal > 0 ? lastTurn.thinkingTokens / turnTotal : null;
+  const thinkingDiag =
+    thinkingShare === null
+      ? '等待本轮数据'
+      : thinkingShare >= 0.35
+        ? '深度思考偏高'
+        : thinkingShare >= 0.15
+          ? '思考占比适中'
+          : '轻量直接回答';
 
   const barScale =
     turnTotal === 0
@@ -220,25 +619,92 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
         ? Math.min(1, contextRatio) * 100
         : 100;
   const denom = Math.max(turnTotal, 1);
-  const inputPct = lastTurn ? (lastTurn.inputTokens / denom) * barScale : 0;
-  const thinkingPct = lastTurn
-    ? (lastTurn.thinkingTokens / denom) * barScale
-    : 0;
-  const outputPct = lastTurn ? (lastTurn.outputTokens / denom) * barScale : 0;
 
-  const payback = computePaybackSummary(
-    snapshot.monthToDateCostUsd,
-    snapshot.subscriptionMonthlyUsd,
-  );
+  const segments: {
+    key: SegmentKey;
+    label: string;
+    tokens: number;
+    share: number;
+    widthPct: number;
+    className: string;
+  }[] = lastTurn
+    ? [
+        {
+          key: 'input',
+          label: 'Input',
+          tokens: lastTurn.inputTokens,
+          share: lastTurn.inputTokens / denom,
+          widthPct: (lastTurn.inputTokens / denom) * barScale,
+          className: 'gtl-seg-input',
+        },
+        {
+          key: 'thinking',
+          label: 'Thinking',
+          tokens: lastTurn.thinkingTokens,
+          share: lastTurn.thinkingTokens / denom,
+          widthPct: (lastTurn.thinkingTokens / denom) * barScale,
+          className: 'gtl-seg-thinking',
+        },
+        {
+          key: 'output',
+          label: 'Output',
+          tokens: lastTurn.outputTokens,
+          share: lastTurn.outputTokens / denom,
+          widthPct: (lastTurn.outputTokens / denom) * barScale,
+          className: 'gtl-seg-output',
+        },
+      ]
+    : [];
 
-  const planSummaryText =
-    snapshot.subscriptionMonthlyUsd !== null
-      ? `${effectiveLimit ? formatTokens(effectiveLimit) : 'Auto'} · ${formatUsd(snapshot.subscriptionMonthlyUsd)}`
-      : '设置套餐';
+  const activeSeg = segments.find((s) => s.key === hoveredSeg) ?? null;
+  const scopeIndex = scope === 'turn' ? 0 : scope === 'day' ? 1 : 2;
+
+  // Smart popover placement so the Liquid Glass card never clips off-screen
+  const rootWidth = rootRef.current?.getBoundingClientRect().width ?? 600;
+  const openBelow = dockPos.mode === 'floating' && dockPos.y < 380;
+  const alignLeft =
+    dockPos.mode === 'floating'
+      ? dockPos.x < 280
+      : Math.abs(dockPos.offsetX) > Math.max(180, rootWidth - 330);
+
+  const anchorStyle: React.CSSProperties =
+    dockPos.mode === 'floating'
+      ? { left: dockPos.x, top: dockPos.y }
+      : { transform: `translateX(${dockPos.offsetX}px)` };
 
   return (
-    <div className="gtl-root" data-theme={theme}>
-      {/* Keep hidden status output for extension integration tests */}
+    <div ref={rootRef} className="gtl-root" data-theme={theme}>
+      {/* Optical Refraction Filter for Chrome 126+ Liquid Glass */}
+      <svg className="gtl-svg-defs" aria-hidden="true">
+        <defs>
+          <filter
+            id="gtl-liquid-refract"
+            x="0%"
+            y="0%"
+            width="100%"
+            height="100%"
+            colorInterpolationFilters="sRGB"
+          >
+            <feImage
+              href={LIQUID_LENS_MAP_URI}
+              x="0"
+              y="0"
+              width="100%"
+              height="100%"
+              preserveAspectRatio="none"
+              result="lensMap"
+            />
+            <feDisplacementMap
+              in="SourceGraphic"
+              in2="lensMap"
+              scale="16"
+              xChannelSelector="R"
+              yChannelSelector="G"
+            />
+          </filter>
+        </defs>
+      </svg>
+
       <output
         hidden
         data-capture-status={snapshot.status.state}
@@ -250,177 +716,431 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       <div
         ref={anchorRef}
         className="gtl-anchor"
+        data-floating={dockPos.mode === 'floating'}
+        style={anchorStyle}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
       >
-        {/* Spring-Expanded Instrument Card */}
+        {/* True Apple Liquid Glass Card */}
         <div
           className="gtl-popover-shell"
-          data-open={isOpen}
-          aria-hidden={!isOpen}
+          data-open={isOpen && !isDragging}
+          data-placement={openBelow ? 'below' : 'above'}
+          data-align={alignLeft ? 'left' : 'right'}
+          aria-hidden={!isOpen || isDragging}
         >
-          <div className="gtl-card" role="dialog" aria-label="Gemini Token Lens">
+          <div
+            ref={cardRef}
+            className="gtl-card"
+            role="dialog"
+            aria-label="Gemini Token Lens"
+            onMouseMove={handleCardMouseMove}
+          >
             {snapshot.status.state === 'error' ? (
-              <div className="gtl-section">
-                {(() => {
-                  const guidance = getErrorGuidance(snapshot.status);
-                  return (
-                    <div className="gtl-error-box" role="alert">
-                      <div className="gtl-error-head">
-                        <span className="gtl-error-title">
-                          <span className="gtl-dot" data-state="error" />
-                          <span>{guidance.title}</span>
-                        </span>
-                        <span className="gtl-error-code">
-                          {snapshot.status.code}
-                        </span>
-                      </div>
-                      <div className="gtl-error-hint">{guidance.hint}</div>
-                      <div className="gtl-error-raw">
-                        {snapshot.status.message}
-                      </div>
+              (() => {
+                const guidance = getErrorGuidance(snapshot.status);
+                return (
+                  <div className="gtl-error-panel" role="alert">
+                    <div className="gtl-error-head">
+                      <span className="gtl-error-title">
+                        <span className="gtl-dot" data-state="error" />
+                        <span>{guidance.title}</span>
+                      </span>
+                      <span className="gtl-error-code">
+                        {snapshot.status.code}
+                      </span>
                     </div>
-                  );
-                })()}
-              </div>
+                    <div className="gtl-error-hint">{guidance.hint}</div>
+                    <div className="gtl-error-raw">
+                      {snapshot.status.message}
+                    </div>
+                  </div>
+                );
+              })()
             ) : (
               <>
-                {/* 1. Top Break-Even Meter */}
-                <div className="gtl-section">
-                  <div className="gtl-meter-top">
-                    <div>
-                      <div className="gtl-meter-label">
-                        <span
-                          className="gtl-dot"
-                          data-state={snapshot.status.state}
-                        />
-                        <span>本月等效 API 费用</span>
-                      </div>
-                      <div className="gtl-meter-figure">
-                        {formatUsd(animatedMonthCost)}
-                      </div>
-                    </div>
+                {/* Top Sliding Liquid Glass Scope Switcher + Limit + Settings */}
+                <div className="gtl-top-bar">
+                  <div
+                    className="gtl-scope-pill"
+                    role="tablist"
+                    aria-label="统计周期切换"
+                  >
+                    <span
+                      className="gtl-scope-thumb"
+                      aria-hidden="true"
+                      style={{ transform: `translateX(${scopeIndex * 100}%)` }}
+                    />
+                    {(
+                      [
+                        ['turn', '本轮'],
+                        ['day', '今日'],
+                        ['month', '本月'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={scope === key}
+                        className="gtl-scope-btn"
+                        data-active={scope === key}
+                        onClick={() => {
+                          setPinnedOpen(true);
+                          setScope(key);
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
 
+                  <div className="gtl-top-actions">
                     <button
                       type="button"
-                      className="gtl-plan-btn"
+                      className="gtl-limit-btn"
+                      data-severity={contextSeverity}
                       aria-expanded={planOpen}
                       onClick={() => {
                         setPinnedOpen(true);
+                        setPrefsOpen(false);
                         setPlanOpen((v) => !v);
                       }}
-                      title="切换套餐上下文上限与月费"
                     >
-                      <span>{planSummaryText}</span>
-                      <span aria-hidden="true">{planOpen ? '▴' : '▾'}</span>
+                      {effectiveLimit ? `${formatTokens(effectiveLimit)} ▾` : '上限 ▾'}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="gtl-icon-btn"
+                      aria-label="偏好设置与预警阈值"
+                      aria-expanded={prefsOpen}
+                      onClick={() => {
+                        setPinnedOpen(true);
+                        setPlanOpen(false);
+                        setPrefsOpen((v) => !v);
+                      }}
+                      title="偏好设置 · 小猫漫步 · 预警阈值"
+                    >
+                      ⚙
                     </button>
                   </div>
-
-                  <div className="gtl-payback-row">
-                    {payback.state === 'unconfigured' ? (
-                      <button
-                        type="button"
-                        className="gtl-payback-pill"
-                        data-state="unconfigured"
-                        onClick={() => {
-                          setPinnedOpen(true);
-                          setPlanOpen(true);
-                        }}
-                      >
-                        {payback.headline}
-                      </button>
-                    ) : (
-                      <span
-                        className="gtl-payback-pill"
-                        data-state={payback.state}
-                      >
-                        {payback.headline}
-                      </span>
-                    )}
-                  </div>
-
-                  {planOpen ? (
-                    <PlanPopover
-                      currentLimit={effectiveLimit}
-                      currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
-                      onSelectPlan={handlePlanSelect}
-                      onClose={() => setPlanOpen(false)}
-                    />
-                  ) : null}
                 </div>
 
-                <div className="gtl-divider" />
+                {/* Threshold Alert Banner */}
+                {alertMessage ? (
+                  <div
+                    className="gtl-alert-strip"
+                    data-severity={overallSeverity}
+                    role="status"
+                  >
+                    <span>{alertMessage}</span>
+                  </div>
+                ) : null}
 
-                {/* 2. Context Breakdown Bar */}
-                <ContextBreakdown
-                  conversation={snapshot.conversation}
-                  effectiveLimit={effectiveLimit}
-                />
+                {/* Plan Popover */}
+                {planOpen ? (
+                  <PlanPopover
+                    currentLimit={effectiveLimit}
+                    currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
+                    onSelectPlan={handlePlanSelect}
+                    onClose={() => setPlanOpen(false)}
+                  />
+                ) : null}
 
-                <div className="gtl-divider" />
+                {/* Preferences Drawer */}
+                {prefsOpen ? (
+                  <div className="gtl-prefs-drawer" role="region" aria-label="微件偏好设置">
+                    <div className="gtl-pref-row">
+                      <span>小猫自主漫步玩耍</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={prefs.autoRoam}
+                        className="gtl-switch"
+                        onClick={() =>
+                          setPrefs((p) => ({ ...p, autoRoam: !p.autoRoam }))
+                        }
+                      />
+                    </div>
 
-                {/* 3. 5h / 7d Real Burn Curve */}
-                <BurnChart
-                  rolling5h={snapshot.rolling5h}
-                  rolling7d={snapshot.rolling7d}
-                />
+                    <div className="gtl-slider-row">
+                      <div className="gtl-slider-head">
+                        <span>琥珀预警线</span>
+                        <span className="gtl-rate-val">{prefs.warnPct}%</span>
+                      </div>
+                      <input
+                        className="gtl-slider"
+                        type="range"
+                        min={50}
+                        max={85}
+                        step={5}
+                        value={prefs.warnPct}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setPrefs((p) => ({
+                            ...p,
+                            warnPct: v,
+                            dangerPct: Math.max(p.dangerPct, v + 5),
+                          }));
+                        }}
+                      />
+                    </div>
+
+                    <div className="gtl-slider-row">
+                      <div className="gtl-slider-head">
+                        <span>警示红线</span>
+                        <span className="gtl-rate-val">{prefs.dangerPct}%</span>
+                      </div>
+                      <input
+                        className="gtl-slider"
+                        type="range"
+                        min={65}
+                        max={95}
+                        step={5}
+                        value={prefs.dangerPct}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setPrefs((p) => ({
+                            ...p,
+                            dangerPct: v,
+                            warnPct: Math.min(p.warnPct, v - 5),
+                          }));
+                        }}
+                      />
+                    </div>
+
+                    {dockPos.mode === 'floating' ? (
+                      <button
+                        type="button"
+                        className="gtl-reset-pos-btn"
+                        onClick={() => setDockPos(DEFAULT_POS)}
+                      >
+                        让小猫跳回聊天栏
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* Centered Optical Hero */}
+                <div className="gtl-hero" data-severity={contextSeverity}>
+                  <div className="gtl-hero-eyebrow">
+                    <span
+                      className="gtl-dot"
+                      data-state={snapshot.status.state}
+                    />
+                    <span>
+                      {scope === 'turn'
+                        ? (lastTurn?.model ?? 'Gemini')
+                        : scope === 'day'
+                          ? '近 24 小时累计'
+                          : '本月累计等效费用'}
+                    </span>
+                  </div>
+
+                  {scope === 'turn' ? (
+                    <>
+                      <div className="gtl-hero-tokens-row">
+                        <span className="gtl-hero-tokens">
+                          {turnTotal > 0 ? formatTokens(animatedTurnTokens) : '0'}
+                        </span>
+                        <span className="gtl-hero-unit">tokens</span>
+                      </div>
+                      <div className="gtl-hero-usd">
+                        <span>{formatUsd(animatedTurnUsd)}</span>
+                        <span className="gtl-dot-sep">·</span>
+                        <span>本月 {formatUsd(animatedMonthUsd)}</span>
+                      </div>
+                    </>
+                  ) : scope === 'day' ? (
+                    <>
+                      <div className="gtl-hero-tokens-row">
+                        <span className="gtl-hero-tokens">
+                          {todayTokens > 0
+                            ? formatTokens(animatedTodayTokens)
+                            : '0'}
+                        </span>
+                        <span className="gtl-hero-unit">tokens</span>
+                      </div>
+                      <div className="gtl-hero-usd">
+                        <span>{formatUsd(animatedTodayUsd)}</span>
+                        <span className="gtl-dot-sep">·</span>
+                        <span>近7日 {formatTokens(animated7dTokens)}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="gtl-hero-tokens-row">
+                        <span className="gtl-hero-tokens">
+                          {formatUsd(animatedMonthUsd)}
+                        </span>
+                      </div>
+                      <div className="gtl-hero-usd">
+                        <span>近7日 {formatTokens(animated7dTokens)} tok</span>
+                        <span className="gtl-dot-sep">·</span>
+                        <span>{formatUsd(snapshot.rolling7d.totalCostUsd)}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {/* Ultra-thin Optical Spectrum Line */}
+                  <div className="gtl-spectrum-wrap">
+                    <div
+                      className="gtl-spectrum-bar"
+                      data-hovering={hoveredSeg !== null}
+                      onMouseLeave={() => setHoveredSeg(null)}
+                    >
+                      {segments.map((seg) =>
+                        seg.tokens > 0 ? (
+                          <div
+                            key={seg.key}
+                            className={`gtl-spectrum-seg ${seg.className}`}
+                            data-active={hoveredSeg === seg.key}
+                            style={{ width: `${Math.max(seg.widthPct, 2)}%` }}
+                            onMouseEnter={() => setHoveredSeg(seg.key)}
+                          />
+                        ) : null,
+                      )}
+                    </div>
+                    {activeSeg ? (
+                      <div className="gtl-spectrum-hover">
+                        <span className={`gtl-swatch ${activeSeg.className}`} />
+                        <span>{activeSeg.label}</span>
+                        <span>{formatExactTokens(activeSeg.tokens)}</span>
+                        <span>({formatPercent(activeSeg.share)})</span>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* Side-by-Side Clear Glass Arc Gauges */}
+                <div className="gtl-arcs-grid">
+                  <ArcGauge
+                    title="5小时限额"
+                    windowHours={5}
+                    quota={snapshot.quota?.window5h}
+                    rolling={snapshot.rolling5h}
+                    warnThreshold={prefs.warnPct}
+                    dangerThreshold={prefs.dangerPct}
+                  />
+                  <ArcGauge
+                    title="周限额"
+                    windowHours={168}
+                    quota={snapshot.quota?.weekly}
+                    rolling={snapshot.rolling7d}
+                    warnThreshold={prefs.warnPct}
+                    dangerThreshold={prefs.dangerPct}
+                  />
+                </div>
+
+                {/* One-Click Spring Detailed Drawer */}
+                <div className="gtl-detail-collapse" data-open={detailOpen}>
+                  <div className="gtl-detail-inner">
+                    <div className="gtl-detail-block">
+                      {lastTurn ? (
+                        <div className="gtl-tri-grid" data-severity={contextSeverity}>
+                          {segments.map((seg) => (
+                            <div key={seg.key} className="gtl-tri-cell">
+                              <span className="gtl-tri-head">
+                                <span
+                                  className={`gtl-swatch ${seg.className}`}
+                                />
+                                <span>{seg.label}</span>
+                              </span>
+                              <span className="gtl-tri-val">
+                                {formatTokens(seg.tokens)}
+                              </span>
+                              <span className="gtl-tri-pct">
+                                {formatPercent(seg.share)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      <div className="gtl-diag-grid">
+                        <div className="gtl-diag-cell">
+                          <span className="gtl-diag-label">按本轮估算余量</span>
+                          <span className="gtl-diag-val">
+                            {estRemainingTurns !== null
+                              ? estRemainingTurns === 0
+                                ? '已近上限'
+                                : `约 ${estRemainingTurns} 轮`
+                              : '—'}
+                          </span>
+                          <span className="gtl-diag-sub">
+                            {effectiveLimit
+                              ? `剩余 ${formatTokens(remainingTokens)}`
+                              : '未设置上限'}
+                          </span>
+                        </div>
+                        <div className="gtl-diag-cell">
+                          <span className="gtl-diag-label">Thinking 占比</span>
+                          <span className="gtl-diag-val">
+                            {thinkingShare !== null
+                              ? formatPercent(thinkingShare)
+                              : '—'}
+                          </span>
+                          <span className="gtl-diag-sub">{thinkingDiag}</span>
+                        </div>
+                      </div>
+
+                      <div className="gtl-rate-strip">
+                        <span className="gtl-rate-label">5h 平均速率</span>
+                        <span className="gtl-rate-val">
+                          {formatTokens(rate5hTokensPerHr)}/h ·{' '}
+                          {formatUsd(rate5hUsdPerHr)}/h
+                        </span>
+                      </div>
+
+                      <BurnChart
+                        rolling5h={snapshot.rolling5h}
+                        rolling7d={snapshot.rolling7d}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="gtl-footer-btn"
+                  aria-expanded={detailOpen}
+                  onClick={() => {
+                    setPinnedOpen(true);
+                    setDetailOpen((v) => !v);
+                  }}
+                >
+                  <span>{detailOpen ? '收起详细' : '详细速率与诊断'}</span>
+                  <span aria-hidden="true">{detailOpen ? '▴' : '▾'}</span>
+                </button>
               </>
             )}
           </div>
         </div>
 
-        {/* Collapsed Dynamic Capsule: 3 core elements only */}
+        {/* Cat-Only Trigger: Living, Walking, Draggable Purple Gemini Pixel Cat */}
         <button
           type="button"
-          className="gtl-capsule"
+          className="gtl-cat-trigger"
           data-open={isOpen}
-          data-severity={severity}
-          data-status={snapshot.status.state}
+          data-dragging={isDragging}
           aria-expanded={isOpen}
           aria-label={
             snapshot.status.state === 'error'
-              ? `采集异常: ${snapshot.status.code}`
-              : `本月等效费用 ${formatUsd(snapshot.monthToDateCostUsd)}，点击展开详情`
+              ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
+              : `Gemini 小猫 · 本轮 ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
           }
-          onClick={handleCapsuleClick}
+          title="点击展开面板 · 按住拎起小猫拖拽"
+          onPointerDown={handleCatPointerDown}
+          onClick={handleCatClick}
         >
-          {/* 1. Status Indicator Dot */}
-          <span className="gtl-dot" data-state={snapshot.status.state} />
-
-          {/* 2. Ultra-thin Segmented Context Bar */}
-          <span
-            className="gtl-mini-bar"
-            data-severity={severity}
-            aria-hidden="true"
-          >
-            {!isError && inputPct > 0 ? (
-              <span
-                className="gtl-mini-seg gtl-seg-input"
-                style={{ width: `${inputPct}%` }}
-              />
-            ) : null}
-            {!isError && thinkingPct > 0 ? (
-              <span
-                className="gtl-mini-seg gtl-seg-thinking"
-                style={{ width: `${thinkingPct}%` }}
-              />
-            ) : null}
-            {!isError && outputPct > 0 ? (
-              <span
-                className="gtl-mini-seg gtl-seg-output"
-                style={{ width: `${outputPct}%` }}
-              />
-            ) : null}
-          </span>
-
-          {/* 3. Rolling Equivalent USD Badge (or Honest Error Badge) */}
-          {isError ? (
-            <span className="gtl-capsule-err">ERR</span>
-          ) : (
-            <span className="gtl-capsule-usd">
-              {formatUsd(animatedMonthCost, true)}
-            </span>
-          )}
+          <GeminiCat
+            status={snapshot.status.state}
+            severity={overallSeverity}
+            action={catAction}
+            facing={catFacing}
+            frame={catFrame}
+          />
         </button>
       </div>
     </div>

@@ -33,11 +33,11 @@ export function ContextBreakdown({
     return (
       <div className="gtl-section">
         <div className="gtl-sec-head">
-          <span className="gtl-sec-title">本轮上下文拆解</span>
-          <span className="gtl-ratio-badge">等待采集</span>
+          <span className="gtl-sec-title">本轮上下文</span>
+          <span className="gtl-ratio-text">等待采集</span>
         </div>
         <div className="gtl-breakdown-bar" aria-hidden="true" />
-        <div className="gtl-empty-note">发送对话后将实时拆解 Input / Thinking / Output 用量。</div>
+        <div className="gtl-empty-note">发送对话后将实时拆解 Input / Thinking / Output。</div>
       </div>
     );
   }
@@ -50,8 +50,6 @@ export function ContextBreakdown({
   const usageRatio =
     effectiveLimit && effectiveLimit > 0 ? turnTotal / effectiveLimit : null;
   const severity = getContextSeverity(usageRatio);
-
-  // If we have a context limit, fill the bar proportionally to limit; otherwise fill 100% of turn.
   const barScale = usageRatio !== null ? Math.min(1, usageRatio) * 100 : 100;
 
   const segments: SegmentInfo[] = [
@@ -87,12 +85,12 @@ export function ContextBreakdown({
     <div className="gtl-section" data-severity={severity}>
       <div className="gtl-sec-head">
         <span className="gtl-sec-title">
-          <span>本轮上下文</span>
-          <span className="gtl-model-tag" title={lastTurn.model}>
+          <span>上下文</span>
+          <span className="gtl-model-subtle" title={lastTurn.model}>
             {lastTurn.model}
           </span>
         </span>
-        <span className="gtl-ratio-badge" data-severity={severity}>
+        <span className="gtl-ratio-text" data-severity={severity}>
           {effectiveLimit
             ? `${formatTokens(turnTotal)} / ${formatTokens(effectiveLimit)} · ${formatPercent(usageRatio ?? 0)}`
             : `${formatTokens(turnTotal)} tok`}

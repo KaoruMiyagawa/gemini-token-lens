@@ -33,6 +33,21 @@ export function formatTokens(tokens: number): string {
   return Math.round(safe).toLocaleString('en-US');
 }
 
+export function formatResetCountdown(resetAt: number, now = Date.now()): string {
+  const diffMs = resetAt - now;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '即将重置';
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m 后重置`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours < 24) {
+    return mins > 0 ? `${hours}h ${mins}m 后重置` : `${hours}h 后重置`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}天 ${remHours}h 后重置` : `${days}天 后重置`;
+}
+
 export function formatExactTokens(tokens: number): string {
   const safe = Number.isFinite(tokens) && tokens >= 0 ? Math.round(tokens) : 0;
   return safe.toLocaleString('en-US');

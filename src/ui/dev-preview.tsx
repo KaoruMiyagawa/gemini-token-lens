@@ -65,7 +65,16 @@ function createInitialSnapshot(): WidgetSnapshot {
     rolling5h,
     rolling7d,
     monthToDateCostUsd: 37.04,
-    quota: null,
+    quota: {
+      window5h: {
+        percentUsed: 38,
+        resetAt: now + (2 * 60 + 24) * 60_000,
+      },
+      weekly: {
+        percentUsed: 62,
+        resetAt: now + (3 * 24 + 14) * 3_600_000,
+      },
+    },
   };
 }
 
@@ -107,10 +116,10 @@ function createPreviewStore(initial: WidgetSnapshot) {
 function DevPreviewApp() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [statusMode, setStatusMode] = useState<
-    'live' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED' | 'STORAGE_ERROR'
+    'live' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED'
   >('live');
+  const [hasQuota, setHasQuota] = useState(true);
   const [autoStream, setAutoStream] = useState(false);
-  const [leakTest, setLeakTest] = useState(false);
 
   const storeRef = useRef<ReturnType<typeof createPreviewStore> | null>(null);
   if (!storeRef.current) {
@@ -119,7 +128,11 @@ function DevPreviewApp() {
 
   const hostRef = useRef<HTMLDivElement | null>(null);
 
-  // Mount real Shadow DOM widget once
+  useEffect(() => {
+    document.body.style.margin = '0';
+    document.body.style.overflowX = 'hidden';
+  }, []);
+
   useEffect(() => {
     const hostEl = hostRef.current;
     if (!hostEl || !storeRef.current) return;
@@ -130,14 +143,13 @@ function DevPreviewApp() {
     };
   }, []);
 
-  // Sync host document theme so WidgetApp auto-detects it just like on gemini.google.com
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     document.body.setAttribute('data-theme', theme);
   }, [theme]);
 
   const applyStatus = (
-    mode: 'live' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED' | 'STORAGE_ERROR',
+    mode: 'live' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED',
   ) => {
     setStatusMode(mode);
     const ctrl = storeRef.current;
@@ -155,24 +167,33 @@ function DevPreviewApp() {
         code: 'ENDPOINT_CHANGED',
         message: 'POST /_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate returned 404',
       };
-    } else if (mode === 'PARSE_FAILED') {
+    } else {
       nextStatus = {
         state: 'error',
         code: 'PARSE_FAILED',
         message: 'Missing candidatesTokenCount in wrb.fr frame #4 (schema mismatch)',
-      };
-    } else {
-      nextStatus = {
-        state: 'error',
-        code: 'STORAGE_ERROR',
-        message: 'chrome.storage.local quota exceeded while appending turn usage',
       };
     }
 
     ctrl.emit({
       ...prev,
       status: nextStatus,
-      conversation: mode === 'idle' ? null : prev.conversation ?? createInitialSnapshot().conversation,
+      conversation:
+        mode === 'idle'
+          ? null
+          : prev.conversation ?? createInitialSnapshot().conversation,
+    });
+  };
+
+  const toggleQuota = () => {
+    const ctrl = storeRef.current;
+    if (!ctrl) return;
+    const prev = ctrl.get();
+    const nextHasQuota = !hasQuota;
+    setHasQuota(nextHasQuota);
+    ctrl.emit({
+      ...prev,
+      quota: nextHasQuota ? createInitialSnapshot().quota : null,
     });
   };
 
@@ -213,6 +234,23 @@ function DevPreviewApp() {
       };
     };
 
+    const nextQuota = prev.quota
+      ? {
+          window5h: prev.quota.window5h
+            ? {
+                ...prev.quota.window5h,
+                percentUsed: Math.min(100, prev.quota.window5h.percentUsed + 7),
+              }
+            : undefined,
+          weekly: prev.quota.weekly
+            ? {
+                ...prev.quota.weekly,
+                percentUsed: Math.min(100, prev.quota.weekly.percentUsed + 2),
+              }
+            : undefined,
+        }
+      : null;
+
     setStatusMode('live');
     ctrl.emit({
       ...prev,
@@ -220,6 +258,7 @@ function DevPreviewApp() {
       monthToDateCostUsd: Number((prev.monthToDateCostUsd + addedCost).toFixed(4)),
       rolling5h: bumpLastBucket(prev.rolling5h),
       rolling7d: bumpLastBucket(prev.rolling7d),
+      quota: nextQuota,
       conversation: {
         ...baseConv,
         totalInputTokens: baseConv.totalInputTokens + addInput,
@@ -233,7 +272,7 @@ function DevPreviewApp() {
           inputTokens: nextInput,
           thinkingTokens: nextThinking,
           outputTokens: nextOutput,
-          costUsd: addedCost,
+          costUsd: Number((baseConv.lastTurn.costUsd + addedCost).toFixed(4)),
         },
       },
     });
@@ -249,11 +288,22 @@ function DevPreviewApp() {
     const inputTokens = Math.round(targetTotal * 0.68);
     const thinkingTokens = Math.round(targetTotal * 0.22);
     const outputTokens = targetTotal - inputTokens - thinkingTokens;
+    const pct = Math.round(targetRatio * 100);
 
     setStatusMode('live');
     ctrl.emit({
       ...prev,
       status: { state: 'live' },
+      quota: prev.quota
+        ? {
+            window5h: prev.quota.window5h
+              ? { ...prev.quota.window5h, percentUsed: pct }
+              : undefined,
+            weekly: prev.quota.weekly
+              ? { ...prev.quota.weekly, percentUsed: Math.min(100, Math.round(pct * 0.85)) }
+              : undefined,
+          }
+        : null,
       conversation: {
         ...baseConv,
         contextLimit: limit,
@@ -282,192 +332,200 @@ function DevPreviewApp() {
     <div
       style={{
         minHeight: '100vh',
-        background: isDark ? '#131314' : '#ffffff',
-        color: isDark ? '#e3e3e3' : '#1f1f1f',
+        position: 'relative',
+        background: isDark
+          ? 'radial-gradient(50% 42% at 72% 62%, rgba(56, 130, 246, 0.28) 0%, rgba(15, 17, 22, 0) 68%), radial-gradient(45% 38% at 52% 48%, rgba(168, 85, 247, 0.18) 0%, rgba(15, 17, 22, 0) 68%), #111216'
+          : 'radial-gradient(52% 44% at 72% 62%, rgba(59, 130, 246, 0.24) 0%, rgba(245, 248, 253, 0) 68%), radial-gradient(46% 38% at 48% 45%, rgba(168, 85, 247, 0.16) 0%, rgba(245, 248, 253, 0) 68%), #f3f6fc',
+        color: isDark ? '#e8ecf2' : '#1b1f26',
         fontFamily:
-          '-apple-system, BlinkMacSystemFont, "Google Sans", "Segoe UI", Roboto, sans-serif',
+          '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Google Sans", "Segoe UI", Roboto, sans-serif',
         display: 'flex',
         flexDirection: 'column',
-        transition: 'background-color 240ms ease, color 240ms ease',
+        transition: 'background 260ms ease, color 240ms ease',
       }}
     >
-      {leakTest ? (
-        <style>{`
-          button { border: 3px dashed magenta !important; font-family: "Comic Sans MS", cursive !important; }
-          div { letter-spacing: 0.14em; }
-        `}</style>
-      ) : null}
-
-      {/* Top Debug Control Dock */}
-      <header
+      {/* Floating Liquid Glass Debug Bar */}
+      <div
         style={{
           position: 'sticky',
-          top: 0,
+          top: 12,
           zIndex: 20,
-          padding: '12px 20px',
-          borderBottom: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'}`,
-          background: isDark ? 'rgba(19,19,20,0.9)' : 'rgba(255,255,255,0.92)',
-          backdropFilter: 'blur(12px)',
           display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
+          justifyContent: 'center',
+          padding: '0 16px',
+          pointerEvents: 'none',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <strong style={{ fontSize: 14, letterSpacing: '-0.01em' }}>
-            Gemini Token Lens · Dev Preview
-          </strong>
-          <span
-            style={{
-              fontSize: 11,
-              padding: '2px 8px',
-              borderRadius: 999,
-              background: isDark ? 'rgba(138,180,248,0.14)' : 'rgba(26,115,232,0.1)',
-              color: isDark ? '#8ab4f8' : '#1a73e8',
-              fontFamily: 'ui-monospace, SFMono-Regular, monospace',
-            }}
-          >
-            Shadow DOM Isolated
-          </span>
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-          {/* Theme switch */}
+        <nav aria-label="预览调试控制栏" style={barStyle(isDark)}>
           <button
             type="button"
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            style={btnStyle(isDark, false)}
+            style={chipStyle(isDark, false)}
           >
-            背景: {isDark ? 'Gemini Dark' : 'Gemini Light'}
+            {isDark ? '深色' : '浅色'}
           </button>
-
-          {/* Status switches */}
-          {(['live', 'idle', 'ENDPOINT_CHANGED', 'PARSE_FAILED', 'STORAGE_ERROR'] as const).map(
-            (m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => applyStatus(m)}
-                style={btnStyle(isDark, statusMode === m)}
-              >
-                {m === 'live'
-                  ? 'live'
-                  : m === 'idle'
-                    ? 'idle'
-                    : `err:${m.split('_')[0]}`}
-              </button>
-            ),
-          )}
-
-          {/* Token animation triggers */}
-          <button
-            type="button"
-            onClick={() => simulateTurn()}
-            style={btnStyle(isDark, false)}
-          >
-            +1 轮增长
+          <span style={sepStyle(isDark)} />
+          {(['live', 'idle', 'ENDPOINT_CHANGED', 'PARSE_FAILED'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => applyStatus(m)}
+              style={chipStyle(isDark, statusMode === m)}
+            >
+              {m === 'live'
+                ? 'Live'
+                : m === 'idle'
+                  ? 'Idle'
+                  : m === 'ENDPOINT_CHANGED'
+                    ? 'Err:协议'
+                    : 'Err:解析'}
+            </button>
+          ))}
+          <span style={sepStyle(isDark)} />
+          <button type="button" onClick={() => simulateTurn()} style={chipStyle(isDark, false)}>
+            +1 轮
           </button>
           <button
             type="button"
             onClick={() => setUtilizationTarget(0.78)}
-            style={btnStyle(isDark, false)}
+            style={chipStyle(isDark, false)}
           >
-            78% 琥珀
+            78%
           </button>
           <button
             type="button"
             onClick={() => setUtilizationTarget(0.94)}
-            style={btnStyle(isDark, false)}
+            style={chipStyle(isDark, false)}
           >
-            94% 红线
+            94%
+          </button>
+          <button
+            type="button"
+            onClick={toggleQuota}
+            style={chipStyle(isDark, !hasQuota)}
+          >
+            {hasQuota ? '无限额' : '有额度'}
           </button>
           <button
             type="button"
             onClick={() => setAutoStream((v) => !v)}
-            style={btnStyle(isDark, autoStream)}
+            style={chipStyle(isDark, autoStream)}
           >
-            {autoStream ? '停止自动增长' : '自动流式增长'}
+            {autoStream ? '暂停' : '自动'}
           </button>
           <button
             type="button"
             onClick={() => {
               setAutoStream(false);
               setStatusMode('live');
+              setHasQuota(true);
               storeRef.current?.emit(createInitialSnapshot());
             }}
-            style={btnStyle(isDark, false)}
+            style={chipStyle(isDark, false)}
           >
             重置
           </button>
-          <button
-            type="button"
-            onClick={() => setLeakTest((v) => !v)}
-            style={btnStyle(isDark, leakTest)}
-            title="向宿主页面注入破坏性 CSS，验证 Shadow DOM 内微件完全不受影响"
-          >
-            {leakTest ? '关闭 CSS 污染' : 'CSS 泄露测试'}
-          </button>
-        </div>
-      </header>
+        </nav>
+      </div>
 
-      {/* Mock Gemini Conversation Area */}
+      {/* Rich Mock Gemini Conversation (extends behind the floating glass so true transparency & edge refraction are visible!) */}
       <main
         style={{
           flex: 1,
           width: '100%',
-          maxWidth: 780,
+          maxWidth: 740,
           margin: '0 auto',
-          padding: '44px 20px 24px',
+          padding: '28px 20px 24px',
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          gap: 32,
+          gap: 20,
+          boxSizing: 'border-box',
         }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div
             style={{
               alignSelf: 'flex-end',
               maxWidth: '72%',
               padding: '12px 18px',
               borderRadius: '20px 20px 6px 20px',
-              background: isDark ? '#282a2c' : '#f0f4f9',
+              background: isDark ? 'rgba(42, 46, 54, 0.82)' : 'rgba(255, 255, 255, 0.86)',
               fontSize: 14,
               lineHeight: 1.6,
             }}
           >
-            帮我对比一下 Gemini 2.5 Pro 在 1M 上下文下的推理吞吐与 API 等效费用，给出精简结论。
+            帮我对比一下 Gemini 2.5 Pro 在 1M 上下文下的推理吞吐与 API 等效费用，并给一段计费示例代码。
           </div>
 
           <div
             style={{
-              maxWidth: '88%',
+              maxWidth: '94%',
               fontSize: 14.5,
               lineHeight: 1.75,
-              color: isDark ? '#d8dce0' : '#333639',
+              color: isDark ? '#d8dce4' : '#2d323b',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
             }}
           >
-            <p style={{ margin: '0 0 10px' }}>
-              好的。在长上下文场景下，输入 Token 随对话轮次线性累积，而思考（Thinking）Token
-              按输出费率计价，往往是单轮成本波动的主要来源。
+            <p style={{ margin: 0 }}>
+              在长上下文场景下，输入 Token 随对话轮次线性累积，而思考（Thinking）Token
+              按输出费率计价，通常是单轮等效成本变化的主要来源。
             </p>
-            <p style={{ margin: 0, color: isDark ? '#9aa0a6' : '#5f6368', fontSize: 13 }}>
-              提示：将鼠标悬停或点击下方输入框右上角的「灵动胶囊」即可触发表盘的弹簧展开效果，并测试分段悬停、套餐切换与 5h/7d 真实燃烧曲线。
+
+            {/* Colorful code & metric card behind the Liquid Glass popover to showcase genuine refraction */}
+            <div
+              style={{
+                borderRadius: 16,
+                padding: '14px 16px',
+                background: isDark
+                  ? 'linear-gradient(135deg, rgba(37, 99, 235, 0.22) 0%, rgba(124, 58, 237, 0.18) 50%, rgba(16, 185, 129, 0.16) 100%)'
+                  : 'linear-gradient(135deg, rgba(59, 130, 246, 0.18) 0%, rgba(168, 85, 247, 0.16) 50%, rgba(16, 185, 129, 0.16) 100%)',
+                border: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'}`,
+                fontFamily: '"SF Mono", "JetBrains Mono", ui-monospace, monospace',
+                fontSize: 12,
+                lineHeight: 1.7,
+              }}
+            >
+              <div style={{ color: isDark ? '#93c5fd' : '#1d4ed8', fontWeight: 600 }}>
+                // Gemini 2.5 Pro Standard Pricing Tiers
+              </div>
+              <div>
+                <span style={{ color: isDark ? '#c4b5fd' : '#6d28d9' }}>const</span>{' '}
+                promptTier = tokens &gt; 200_000 ?{' '}
+                <span style={{ color: isDark ? '#6ee7b7' : '#047857' }}>2.50</span> :{' '}
+                <span style={{ color: isDark ? '#6ee7b7' : '#047857' }}>1.25</span>;
+              </div>
+              <div>
+                <span style={{ color: isDark ? '#c4b5fd' : '#6d28d9' }}>const</span>{' '}
+                outputTier = tokens &gt; 200_000 ?{' '}
+                <span style={{ color: isDark ? '#fcd34d' : '#b45309' }}>15.00</span> :{' '}
+                <span style={{ color: isDark ? '#fcd34d' : '#b45309' }}>10.00</span>;
+              </div>
+              <div style={{ marginTop: 6, color: isDark ? '#9ca3af' : '#4b5563' }}>
+                → 建议在超过 200K 上下文后开启新会话以保持最低输入单价。
+              </div>
+            </div>
+
+            <p style={{ margin: 0, color: isDark ? '#9aa3b2' : '#4b5563', fontSize: 13.5 }}>
+              你可以把鼠标在液态玻璃卡片表面移动，观察边缘曲面折射与随光标流动的镜面高光；点击顶部「浅色」可对比浅色陶瓷液态玻璃。
             </p>
           </div>
         </div>
 
-        {/* Simulated Gemini Composer Area with Shadow DOM Widget right above it */}
-        <div style={{ width: '100%', paddingBottom: 16 }}>
+        {/* Simulated Gemini Composer with Shadow DOM Widget */}
+        <div style={{ width: '100%', paddingBottom: 14 }}>
           <div ref={hostRef} id="gemini-token-lens-preview-host" />
 
           <div
             style={{
               borderRadius: 28,
-              border: `1px solid ${isDark ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.12)'}`,
-              background: isDark ? '#1e1f20' : '#f0f4f9',
+              background: isDark ? 'rgba(30, 32, 38, 0.82)' : 'rgba(255, 255, 255, 0.82)',
+              backdropFilter: 'blur(16px)',
+              boxShadow: isDark
+                ? '0 0 0 0.5px rgba(255,255,255,0.1)'
+                : '0 4px 16px rgba(15,23,42,0.06), 0 0 0 0.5px rgba(15,23,42,0.06)',
               padding: '16px 20px',
               display: 'flex',
               alignItems: 'center',
@@ -475,7 +533,7 @@ function DevPreviewApp() {
               gap: 12,
             }}
           >
-            <span style={{ fontSize: 15, color: isDark ? '#9aa0a6' : '#5f6368' }}>
+            <span style={{ fontSize: 15, color: isDark ? '#8e95a3' : '#5f6368' }}>
               问问 Gemini...
             </span>
             <span
@@ -483,12 +541,12 @@ function DevPreviewApp() {
                 width: 32,
                 height: 32,
                 borderRadius: 999,
-                background: isDark ? '#2f3133' : '#e1e7ef',
+                background: isDark ? 'rgba(255,255,255,0.09)' : '#e6ecf5',
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 fontSize: 13,
-                color: isDark ? '#c4c7c5' : '#444746',
+                color: isDark ? '#d1d5db' : '#444746',
               }}
             >
               ↑
@@ -500,37 +558,57 @@ function DevPreviewApp() {
   );
 }
 
-function btnStyle(isDark: boolean, active: boolean): React.CSSProperties {
+function barStyle(isDark: boolean): React.CSSProperties {
+  return {
+    pointerEvents: 'auto',
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    padding: '4px 7px',
+    borderRadius: 999,
+    background: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.45)',
+    backdropFilter: 'blur(20px) saturate(200%)',
+    WebkitBackdropFilter: 'blur(20px) saturate(200%)',
+    boxShadow: isDark
+      ? '0 8px 24px rgba(0,0,0,0.36), inset 0 1px 0 rgba(255,255,255,0.24)'
+      : '0 8px 20px rgba(15,23,42,0.08), inset 0 1px 0 rgba(255,255,255,0.9)',
+  };
+}
+
+function chipStyle(isDark: boolean, active: boolean): React.CSSProperties {
   return {
     appearance: 'none',
-    border: `1px solid ${
-      active
-        ? isDark
-          ? '#8ab4f8'
-          : '#1a73e8'
-        : isDark
-          ? 'rgba(255,255,255,0.14)'
-          : 'rgba(15,23,42,0.14)'
-    }`,
+    border: 'none',
     background: active
       ? isDark
-        ? 'rgba(138,180,248,0.18)'
-        : 'rgba(26,115,232,0.12)'
-      : isDark
-        ? '#1e1f20'
-        : '#f8fafd',
+        ? 'rgba(255,255,255,0.18)'
+        : 'rgba(255,255,255,0.85)'
+      : 'transparent',
     color: active
       ? isDark
-        ? '#8ab4f8'
-        : '#1a73e8'
+        ? '#ffffff'
+        : '#11141a'
       : isDark
-        ? '#e3e3e3'
-        : '#1f1f1f',
-    borderRadius: 8,
-    padding: '5px 10px',
-    fontSize: 12,
-    fontWeight: 500,
+        ? 'rgba(240,245,255,0.72)'
+        : '#4e5664',
+    boxShadow: active && !isDark ? '0 1px 4px rgba(15,23,42,0.08)' : 'none',
+    borderRadius: 999,
+    padding: '4px 9px',
+    fontSize: 11.5,
+    fontWeight: active ? 600 : 500,
     cursor: 'pointer',
+    transition: 'background-color 140ms ease, color 140ms ease',
+  };
+}
+
+function sepStyle(isDark: boolean): React.CSSProperties {
+  return {
+    width: 1,
+    height: 12,
+    background: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.12)',
+    margin: '0 2px',
   };
 }
 

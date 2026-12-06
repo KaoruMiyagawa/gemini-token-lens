@@ -19,28 +19,16 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
   const activeWindow = windowKey === '5h' ? rolling5h : rolling7d;
   const buckets = activeWindow.buckets;
 
-  const svgWidth = 320;
-  const svgHeight = 76;
-  const padTop = 8;
+  const svgWidth = 296;
+  const svgHeight = 74;
+  const padTop = 6;
   const padBottom = 18;
   const plotHeight = svgHeight - padTop - padBottom;
 
   const maxTokens = Math.max(1, ...buckets.map((b) => b.totalTokens));
   const count = Math.max(1, buckets.length);
   const slotWidth = svgWidth / count;
-  const barWidth = Math.min(28, Math.max(10, slotWidth * 0.56));
-
-  const points = buckets.map((b, i) => {
-    const cx = i * slotWidth + slotWidth / 2;
-    const ratio = b.totalTokens / maxTokens;
-    const h = b.totalTokens > 0 ? Math.max(3, ratio * plotHeight) : 1.5;
-    const y = padTop + (plotHeight - h);
-    return { cx, y, h, bucket: b };
-  });
-
-  const polylinePoints = points
-    .map((p) => `${p.cx.toFixed(1)},${p.y.toFixed(1)}`)
-    .join(' ');
+  const barWidth = Math.min(26, Math.max(12, slotWidth * 0.48));
 
   const hoveredBucket =
     hoveredIndex !== null && hoveredIndex < buckets.length
@@ -50,12 +38,12 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
   return (
     <div className="gtl-section">
       <div className="gtl-sec-head">
-        <div className="gtl-seg-tabs" role="tablist" aria-label="真实燃烧时间窗口">
+        <div className="gtl-text-tabs" role="tablist" aria-label="真实燃烧时间窗口">
           <button
             type="button"
             role="tab"
             aria-selected={windowKey === '5h'}
-            className="gtl-tab"
+            className="gtl-text-tab"
             data-active={windowKey === '5h'}
             onClick={() => {
               setWindowKey('5h');
@@ -68,7 +56,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
             type="button"
             role="tab"
             aria-selected={windowKey === '7d'}
-            className="gtl-tab"
+            className="gtl-text-tab"
             data-active={windowKey === '7d'}
             onClick={() => {
               setWindowKey('7d');
@@ -79,10 +67,28 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
           </button>
         </div>
 
-        <div className="gtl-burn-totals">
-          <strong>{formatTokens(activeWindow.totalTokens)}</strong>
-          <span>·</span>
-          <span>{formatUsd(activeWindow.totalCostUsd)}</span>
+        <div className="gtl-burn-summary">
+          {hoveredBucket ? (
+            <>
+              <span>
+                {formatBucketLabel(
+                  hoveredBucket.startTimestamp,
+                  hoveredBucket.endTimestamp,
+                  activeWindow.windowHours,
+                )}
+              </span>
+              {' · '}
+              <strong>{formatTokens(hoveredBucket.totalTokens)}</strong>
+              {' · '}
+              <span>{formatUsd(hoveredBucket.totalCostUsd)}</span>
+            </>
+          ) : (
+            <>
+              <strong>{formatTokens(activeWindow.totalTokens)}</strong>
+              {' · '}
+              <span>{formatUsd(activeWindow.totalCostUsd)}</span>
+            </>
+          )}
         </div>
       </div>
 
@@ -92,107 +98,54 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           preserveAspectRatio="none"
           role="img"
-          aria-label={`${windowKey} 真实 Token 燃烧曲线`}
+          aria-label={`${windowKey} 真实 Token 燃烧趋势`}
         >
-          {/* Baseline hairline */}
-          <line
-            x1={0}
-            y1={padTop + plotHeight}
-            x2={svgWidth}
-            y2={padTop + plotHeight}
-            stroke="var(--gtl-chart-grid)"
-            strokeWidth={1}
-          />
-          <line
-            x1={0}
-            y1={padTop + plotHeight * 0.5}
-            x2={svgWidth}
-            y2={padTop + plotHeight * 0.5}
-            stroke="var(--gtl-chart-grid)"
-            strokeWidth={1}
-            strokeDasharray="2 3"
-          />
+          {buckets.map((bucket, i) => {
+            const cx = i * slotWidth + slotWidth / 2;
+            const ratio = bucket.totalTokens / maxTokens;
+            const isEmpty = bucket.totalTokens <= 0;
+            const h = isEmpty ? 3 : Math.max(5, ratio * plotHeight);
+            const y = padTop + (plotHeight - h);
+            const active = hoveredIndex === i;
 
-          {/* Bars */}
-          {points.map((p, i) => (
-            <g
-              key={p.bucket.startTimestamp}
-              onMouseEnter={() => setHoveredIndex(i)}
-            >
-              {/* Invisible hit column for effortless hover */}
-              <rect
-                x={i * slotWidth}
-                y={0}
-                width={slotWidth}
-                height={svgHeight}
-                fill="transparent"
-                style={{ cursor: 'pointer' }}
-              />
-              <rect
-                className="gtl-chart-bar"
-                data-active={hoveredIndex === i}
-                x={p.cx - barWidth / 2}
-                y={p.y}
-                width={barWidth}
-                height={p.h}
-                rx={3}
-              />
-              <text
-                className="gtl-chart-tick"
-                x={p.cx}
-                y={svgHeight - 3}
+            return (
+              <g
+                key={bucket.startTimestamp}
+                onMouseEnter={() => setHoveredIndex(i)}
               >
-                {formatBucketShortTick(
-                  p.bucket.startTimestamp,
-                  activeWindow.windowHours,
-                )}
-              </text>
-            </g>
-          ))}
-
-          {/* Trend polyline overlay */}
-          {points.length > 1 && activeWindow.totalTokens > 0 ? (
-            <polyline
-              fill="none"
-              stroke="var(--gtl-chart-line)"
-              strokeWidth={1.6}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              points={polylinePoints}
-              style={{ pointerEvents: 'none', opacity: 0.9 }}
-            />
-          ) : null}
-
-          {/* Active point highlight */}
-          {hoveredIndex !== null && points[hoveredIndex] ? (
-            <circle
-              cx={points[hoveredIndex].cx}
-              cy={points[hoveredIndex].y}
-              r={3}
-              fill="var(--gtl-chart-line)"
-              stroke="var(--gtl-surface-solid)"
-              strokeWidth={1.5}
-              style={{ pointerEvents: 'none' }}
-            />
-          ) : null}
+                <rect
+                  x={i * slotWidth}
+                  y={0}
+                  width={slotWidth}
+                  height={svgHeight}
+                  fill="transparent"
+                  style={{ cursor: 'pointer' }}
+                />
+                <rect
+                  className="gtl-chart-bar"
+                  data-active={active}
+                  data-empty={isEmpty}
+                  x={cx - barWidth / 2}
+                  y={y}
+                  width={barWidth}
+                  height={h}
+                  rx={4}
+                />
+                <text
+                  className="gtl-chart-tick"
+                  data-active={active}
+                  x={cx}
+                  y={svgHeight - 2}
+                >
+                  {formatBucketShortTick(
+                    bucket.startTimestamp,
+                    activeWindow.windowHours,
+                  )}
+                </text>
+              </g>
+            );
+          })}
         </svg>
-      </div>
-
-      <div className="gtl-chart-footnote">
-        {hoveredBucket ? (
-          <span className="gtl-chart-bucket-readout">
-            {formatBucketLabel(
-              hoveredBucket.startTimestamp,
-              hoveredBucket.endTimestamp,
-              activeWindow.windowHours,
-            )}
-            {' · '}
-            {formatTokens(hoveredBucket.totalTokens)} tok ·{' '}
-            {formatUsd(hoveredBucket.totalCostUsd)}
-          </span>
-        ) : (
-          <span>仅记录本地真实已烧用量 · 不虚构官方配额</span>
-        )}
       </div>
     </div>
   );
