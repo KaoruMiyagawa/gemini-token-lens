@@ -1,0 +1,48 @@
+export type PlatformId = 'gemini' | 'claude' | 'chatgpt';
+
+export type CaptureStatus =
+  | { state: 'live' }
+  | { state: 'idle' }
+  | { state: 'error'; code: 'PARSE_FAILED' | 'ENDPOINT_CHANGED' | 'STORAGE_ERROR'; message: string };
+
+export interface TurnTokenUsage {
+  turnId: string;
+  timestamp: number;
+  model: string;
+  inputTokens: number;
+  thinkingTokens: number;
+  outputTokens: number;
+  costUsd: number;
+}
+
+export interface ConversationMetrics {
+  conversationId: string;
+  contextLimit: number | null;
+  totalInputTokens: number;
+  totalThinkingTokens: number;
+  totalOutputTokens: number;
+  totalCostUsd: number;
+  lastTurn: TurnTokenUsage;
+}
+
+export interface RollingBurnWindow {
+  windowHours: 5 | 168;
+  totalTokens: number;
+  totalCostUsd: number;
+  buckets: {
+    startTimestamp: number;
+    endTimestamp: number;
+    totalTokens: number;
+    totalCostUsd: number;
+  }[];
+}
+
+export interface WidgetSnapshot {
+  platform: PlatformId;
+  subscriptionMonthlyUsd: number | null;
+  status: CaptureStatus;
+  conversation: ConversationMetrics | null;
+  rolling5h: RollingBurnWindow;
+  rolling7d: RollingBurnWindow;
+  monthToDateCostUsd: number;
+}

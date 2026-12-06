@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Token Lens",
+  "version": "0.1.0",
+  "description": "Track reported Gemini token usage and equivalent API costs locally.",
+  "minimum_chrome_version": "126",
+  "permissions": ["storage"],
+  "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "js": ["bridge.js"]
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": ["capture.js"]
+    }
+  ]
+}
