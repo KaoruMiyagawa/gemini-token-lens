@@ -1,4 +1,4 @@
-type RpcId = 'StreamGenerate' | 'qpEbW';
+type RpcId = 'StreamGenerate' | 'qpEbW' | 'executeQuery';
 
 // These are wire schema names. Never enumerate names from the response.
 const safeFields = [
@@ -10,13 +10,14 @@ const numericFields = [
   'resetAt', 'thoughtsTokenCount', 'toolUsePromptTokenCount', 'totalTokenCount',
 ] as const;
 const knownFields = [...safeFields, ...numericFields] as const;
+type ShapeField = (typeof knownFields)[number] | 'poolType' | 'percentageUsed' | 'windowRefreshesAt';
 const maxArrayItems = 24;
 const maxDepth = 6;
 const maxNodes = 160;
 
 type Shape =
   | { type: 'array'; length: number; items?: Shape[] }
-  | { type: 'object'; fields?: Partial<Record<(typeof knownFields)[number], Shape>> }
+  | { type: 'object'; fields?: Partial<Record<ShapeField, Shape>> }
   | { type: 'number'; value?: number }
   | { type: 'string' | 'boolean' | 'null' | 'undefined' | 'bigint' | 'symbol' | 'function' };
 
@@ -60,6 +61,30 @@ function describeShape(value: unknown, budget: { remaining: number }, depth = 0,
   return Object.keys(fields).length > 0 ? { type: 'object', fields } : { type: 'object' };
 }
 
+function describeType(value: unknown): Shape {
+  if (Array.isArray(value)) return { type: 'array', length: value.length };
+  if (value === null) return { type: 'null' };
+  return { type: typeof value };
+}
+
+function describeGraphqlPools(value: unknown): Shape {
+  if (!Array.isArray(value)) return describeType(value);
+  const items = value.slice(0, maxArrayItems).map((pool: unknown): Shape => {
+    if (pool === null || typeof pool !== 'object' || Array.isArray(pool)) return describeType(pool);
+    const record = pool as Record<string, unknown>;
+    const fields: NonNullable<Extract<Shape, { type: 'object' }>['fields']> = {};
+    for (const field of ['poolType', 'percentageUsed'] as const) {
+      if (Object.hasOwn(record, field)) fields[field] = describeType(record[field]);
+    }
+    const gxu = record.gxu;
+    if (gxu !== null && typeof gxu === 'object' && Object.hasOwn(gxu, 'windowRefreshesAt')) {
+      fields.windowRefreshesAt = describeType((gxu as Record<string, unknown>).windowRefreshesAt);
+    }
+    return Object.keys(fields).length > 0 ? { type: 'object', fields } : { type: 'object' };
+  });
+  return { type: 'array', length: value.length, items };
+}
+
 export class GeminiRpcDebug {
   private readonly samples: { rpc: RpcId; payload: unknown }[] = [];
 
@@ -75,7 +100,8 @@ export class GeminiRpcDebug {
     try {
       if (!this.rpc || !this.isEnabled()) return;
       const samples = this.samples.length > 0
-        ? this.samples.map(({ rpc, payload }) => describeShape(payload, { remaining: maxNodes }, 0, rpc === 'qpEbW' ? [] : undefined))
+        ? this.samples.map(({ rpc, payload }) => rpc === 'executeQuery' ? describeGraphqlPools(payload)
+          : describeShape(payload, { remaining: maxNodes }, 0, rpc === 'qpEbW' ? [] : undefined))
         : [{ type: 'string' }]; // Only the response body type is known when the envelope could not be read.
       console.debug('[Gemini Token Lens] RPC response structure', { rpc: this.rpc, samples });
     } catch {

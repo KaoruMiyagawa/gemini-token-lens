@@ -47,9 +47,11 @@ Chrome 烟测使用隔离浏览器和拦截的 RPC 测试响应，覆盖扩展�
 
 ## 2026-12-06 · 额度缓存、日志保留和结构调试
 
-- 额度使用独立的 `gemini-token-lens:v1:quota:<account>` 存储键。`account` 是 Gemini URL 中的账号槽位，未指定时使用 `0`。后台按窗口串行写入最新的有效 `qpEbW` 读数，部分响应可补齐另一个窗口。标签页启动时读取缓存，并通过 `chrome.storage.onChanged` 更新同账号的视图。窗口只在 `resetAt > now` 时显示。临时解析和写入错误留在当前标签页内存，刷新页面即可清除。账号槽位由 Gemini 分配，账号登录顺序变化后由新的有效读数更新相应槽位。
+- 额度使用独立的 `gemini-token-lens:v1:quota:<account>` 存储键。`account` 是 Gemini URL 中的账号槽位，未指定时使用 `0`。后台按窗口串行写入最新的有效额度读数，部分响应可补齐另一个窗口。标签页启动时读取缓存，并通过 `chrome.storage.onChanged` 更新同账号的视图。窗口只在 `resetAt > now` 时显示。临时解析和写入错误留在当前标签页内存，刷新页面即可清除。账号槽位由 Gemini 分配，账号登录顺序变化后由新的有效读数更新相应槽位。
 - 写入用量回合时清理历史日志。待清理回合必须同时早于浏览器本地自然月的月初和当前时刻前 168 小时，两条边界上的事件均保留。后台在删除前查找已打开的 Gemini 会话并保留其历史，按原来的会话 ID 和回合 ID 去重。无法确认活跃会话时跳过本次删除，并继续尝试保存新回合。用量键和 v1 契约沿用原结构。
 - Manifest 的 API 权限只有 `storage`，主机权限和内容脚本范围均为 `https://gemini.google.com/*`。后台需要该主机权限来保护已打开的 Gemini 会话历史。 [Chrome 标签页权限说明](https://developer.chrome.com/docs/extensions/reference/api/tabs#permissions)
+
+- 新版额度来自「设置 → 用量限额」页面触发的同源 `GEMINI_WEB_GRAPHQL/executeQuery`。只有 `variables.includeUsageLimits` 为 `true` 的请求才要求额度响应。解析器在 `data.viewer.if_can_see_usage_limits.rpcs.getUsageInfo.pools` 中按窗口枚举读取 5 小时和每周额度，将使用比率换算为百分比，将 `gxu.windowRefreshesAt` 换算为 Unix 毫秒。旧版 `qpEbW` 读数继续进入同一个账号缓存。
 
 ### 在 Gemini 页面核对 RPC 结构
 
@@ -60,6 +62,6 @@ localStorage.setItem('gemini-token-lens:debug', '1');
 location.reload();
 ```
 
-在 Console 中启用 Verbose 日志，筛选 `RPC response structure`。每个匹配的 `StreamGenerate` 或 `qpEbW` 响应最多产生一条 `console.debug` 摘要，包含固定 RPC ID、白名单字段名、数组长度和类型签名。所有标量值只输出类型。范围和采样数量均有限，复用正常采集已解码的响应，无需额外解析。解析错误仍走常规状态通道。
+在 Console 中启用 Verbose 日志，筛选 `RPC response structure`。每个匹配的 `StreamGenerate`、`qpEbW` 或 `executeQuery` 额度响应最多产生一条 `console.debug` 摘要。`StreamGenerate` 的标量只显示类型。`qpEbW` 额外保留已知槽位中有效的窗口枚举、使用百分比及重置时间的秒和纳秒数值，字符串只显示类型。`executeQuery` 只显示额度池数组长度，以及 `poolType`、`percentageUsed`、`windowRefreshesAt` 的类型。范围和采样数量均有限，复用正常采集已解码的响应。解析错误仍走常规状态通道。
 
 关闭时执行 `localStorage.removeItem('gemini-token-lens:debug')`。已开启页面会立即停止输出，刷新后也会停用探测器。默认关闭的页面只在启动时检查一次开关。

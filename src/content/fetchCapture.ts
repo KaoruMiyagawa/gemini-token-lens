@@ -19,7 +19,7 @@ export function wrapFetch<Endpoint extends string>(
     if (!match) return pending;
     const { endpoint, required } = match;
     const account = geminiAccountId(url) ?? geminiAccountId(new URL(getPageUrl?.() ?? base)) ?? '0';
-    const quotaRequested = endpoint !== 'StreamGenerate' && required && isGeminiQuotaRequest(url);
+    const quotaRequested = required && isGeminiQuotaRequest(url);
     const reportQuota = (quota: CapturedQuota, observedAt: number) =>
       report({ channel: CAPTURE_CHANNEL, type: 'quota', account, quota, observedAt });
     const reportFailure = (code: CaptureFailure['code'], message: string, observedAt: number, inQuota = quotaRequested) => {

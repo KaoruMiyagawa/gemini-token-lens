@@ -1,7 +1,7 @@
 import type { CaptureResult, CapturedQuota, CapturedTurn, SiteAdapter } from './SiteAdapter';
 import { GeminiRpcDebug } from './GeminiRpcDebug';
 
-type GeminiEndpoint = 'StreamGenerate' | 'batchexecute';
+type GeminiEndpoint = 'StreamGenerate' | 'batchexecute' | 'executeQuery';
 type WireContext = {
   conversationId?: unknown;
   turnId?: unknown;
@@ -12,6 +12,10 @@ type UsageRecord = { metadata: unknown; context: WireContext };
 
 export const GEMINI_ORIGIN = 'https://gemini.google.com';
 const quotaRpc = 'qpEbW';
+const graphqlExecutionPath = /^\/(?:u\/\d+\/)?_\/BardChatUi\/graphql\/schemas\/GEMINI_WEB_GRAPHQL\/(executeQuery[\w.-]*)$/;
+const xssiPrefix = /^\)\]\}'(?:\r?\n|$)/;
+// Allow an hour of clock skew when comparing the five-hour reset to the local clock.
+const maxFiveHourLeadMs = 6 * 3_600_000;
 // History RPCs can contain the same c_/r_ IDs as a generation response.
 const historyRpcs = new Set(['MaZiqc', 'hNvQHb', 'EqPOKe']);
 
@@ -24,6 +28,18 @@ export function geminiAccountId(url: URL): string | undefined {
 }
 
 export function isGeminiQuotaRequest(url: URL): boolean {
+  if (url.origin !== GEMINI_ORIGIN) return false;
+  if (graphqlExecutionPath.test(url.pathname)) {
+    try {
+      const variables: unknown = JSON.parse(url.searchParams.get('variables') ?? '');
+      return isRecord(variables) && variables.includeUsageLimits === true;
+    } catch {
+      return false;
+    }
+  }
+  if (!url.pathname.includes('/_/BardChatUi/data/') || !/^batchexecute[\w.-]*$/i.test(url.pathname.split('/').at(-1) ?? '')) {
+    return false;
+  }
   return ['rpcids', 'rpcid'].some(key => url.searchParams.getAll(key)
     .some(ids => ids.split(',').some(id => id.trim() === quotaRpc)));
 }
@@ -34,7 +50,14 @@ export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
   constructor(private readonly isRpcDebugEnabled?: () => boolean) {}
 
   matchEndpoint(url: URL): ReturnType<SiteAdapter<GeminiEndpoint>['matchEndpoint']> {
-    if (url.origin !== GEMINI_ORIGIN || !url.pathname.includes('/_/BardChatUi/data/')) return null;
+    if (url.origin !== GEMINI_ORIGIN) return null;
+    const query = graphqlExecutionPath.exec(url.pathname);
+    if (query) {
+      const required = isGeminiQuotaRequest(url);
+      if (query[1] === 'executeQuery') return { endpoint: 'executeQuery', required };
+      return required ? { endpoint: 'changed', required: true } : null;
+    }
+    if (!url.pathname.includes('/_/BardChatUi/data/')) return null;
     const name = url.pathname.split('/').at(-1) ?? '';
     if (name === 'StreamGenerate') return { endpoint: name, required: true };
     const quotaRequested = isGeminiQuotaRequest(url);
@@ -47,9 +70,11 @@ export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
 
   parse(endpoint: GeminiEndpoint, body: string, timestamp: number, required = false): CaptureResult {
     const stream = endpoint === 'StreamGenerate';
+    const rpc = endpoint === 'batchexecute' ? quotaRpc : endpoint;
     const debug = this.isRpcDebugEnabled?.()
-      ? new GeminiRpcDebug(this.isRpcDebugEnabled, stream ? 'StreamGenerate' : required ? quotaRpc : undefined)
+      ? new GeminiRpcDebug(this.isRpcDebugEnabled, stream || required ? rpc : undefined)
       : undefined;
+    if (endpoint === 'executeQuery') return parseGraphqlQuota(body, timestamp, required, debug);
     let confirmed = stream || required;
     let readingQuota = false;
     let quota: CaptureResult['quota'];
@@ -139,6 +164,68 @@ function readUnclassifiedPayload(value: unknown): unknown {
   }
 }
 
+function parseGraphqlQuota(body: string, timestamp: number, required: boolean, debug?: GeminiRpcDebug): CaptureResult {
+  let confirmed = required;
+  const quota: NonNullable<CapturedQuota> = {};
+  try {
+    const payload = parseJson(body.trimStart().replace(xssiPrefix, ''), 'GraphQL response');
+    if (!Array.isArray(payload) && !isRecord(payload)) throw new Error('GraphQL response must be an object or array');
+
+    for (const entry of Array.isArray(payload) ? payload : [payload]) {
+      if (!isRecord(entry) || !isRecord(entry.data) || !isRecord(entry.data.viewer)) continue;
+      const viewer = entry.data.viewer;
+      if (!Object.hasOwn(viewer, 'if_can_see_usage_limits')) continue;
+      confirmed = true;
+      const limits = viewer.if_can_see_usage_limits;
+      if (limits == null) continue;
+      const info = isRecord(limits) && isRecord(limits.rpcs) ? limits.rpcs.getUsageInfo : undefined;
+      const pools = isRecord(info) ? info.pools : undefined;
+      debug?.observe('executeQuery', pools);
+      if (!Array.isArray(pools)) throw new Error('GraphQL usage info has invalid pools');
+
+      for (const pool of pools) {
+        if (!isRecord(pool)) continue;
+        const window = pool.poolType === 'GXU_FIVE_HOURLY' ? 'window5h' : pool.poolType === 'GXU_WEEKLY' ? 'weekly' : null;
+        if (window === null || pool.gxu == null) continue;
+        if (!isRecord(pool.gxu)) throw new Error('GraphQL ' + window + ' has invalid gxu');
+        const refresh = pool.gxu.windowRefreshesAt;
+        if (refresh == null) continue;
+        const resetAt = readResetTime(refresh);
+        if (!Number.isFinite(resetAt) || resetAt <= 0) {
+          throw new Error('GraphQL ' + window + ' has an invalid windowRefreshesAt');
+        }
+        const ratio = pool.percentageUsed;
+        if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+          throw new Error('GraphQL ' + window + ' has an invalid percentageUsed');
+        }
+        if (window === 'window5h' && resetAt - timestamp > maxFiveHourLeadMs) continue;
+        quota[window] = { percentUsed: Number((ratio * 100).toFixed(4)), resetAt };
+      }
+    }
+    if (!confirmed) return { turns: [] };
+    return { turns: [], quota: quota.window5h || quota.weekly ? quota : null };
+  } catch (cause) {
+    if (!confirmed) return { turns: [] };
+    throw Object.assign(new Error('executeQuery: ' + errorMessage(cause), { cause }), {
+      code: 'PARSE_FAILED' as const, quotaFailure: true,
+    });
+  } finally {
+    debug?.log();
+  }
+}
+
+function readResetTime(value: unknown): number {
+  if (typeof value !== 'string') return NaN;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)$/.exec(value);
+  if (!match) return NaN;
+  const [, wallTime, fraction = '', zone = ''] = match;
+  const civilTime = Date.parse(wallTime + 'Z');
+  // Date.parse can silently roll an invalid calendar date into the next month.
+  if (!Number.isFinite(civilTime) || new Date(civilTime).toISOString().slice(0, 19) !== wallTime) return NaN;
+  const offset = zone.length === 3 ? zone + ':00' : zone;
+  return Date.parse(wallTime + '.' + fraction.slice(0, 3).padEnd(3, '0') + offset);
+}
+
 function readQuota(payload: unknown, timestamp: number): CapturedQuota {
   if (!Array.isArray(payload)) throw new Error('qpEbW payload is missing its quota rows');
   if (payload.length === 0 || payload[0] === null) return null;
@@ -163,15 +250,14 @@ function readQuota(payload: unknown, timestamp: number): CapturedQuota {
     if (seconds === 0) continue;
     const resetAt = seconds * 1000 + Math.floor(nanos / 1_000_000);
     if (resetAt > 8_640_000_000_000_000) throw new Error(`qpEbW ${window} has an invalid reset timestamp`);
-    // Allow an hour of clock skew when comparing the server reset to the local clock.
-    if (window === 'window5h' && resetAt - timestamp > 6 * 3_600_000) continue;
+    if (window === 'window5h' && resetAt - timestamp > maxFiveHourLeadMs) continue;
     quota[window] = { percentUsed, resetAt };
   }
   return quota.window5h || quota.weekly ? quota : null;
 }
 
 function* readFrames(body: string): Generator<unknown> {
-  const text = body.trimStart().replace(/^\)\]\}'(?:\r?\n|$)/, '').trimStart();
+  const text = body.trimStart().replace(xssiPrefix, '').trimStart();
   if (!text) throw new Error('Empty RPC response');
   if (!/^\d/.test(text)) {
     try {

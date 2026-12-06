@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GeminiAdapter } from '../src/adapters/GeminiAdapter';
+import { GeminiAdapter, isGeminiQuotaRequest } from '../src/adapters/GeminiAdapter';
 
 const timestamp = 1_800_000_000_000;
 const identity = { conversationId: 'c_abc', responseId: 'r_def', modelVersion: 'gemini-3.8-flash' };
@@ -9,6 +9,103 @@ function frame(payload: unknown, rpcId: string | null = null) {
   const json = `\n${JSON.stringify([['wrb.fr', rpcId, JSON.stringify(payload)]])}\n`;
   return `${json.length}${json}`;
 }
+
+
+const queryPath = '/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
+const queryTimestamp = Date.parse('2026-12-06T16:00:00Z');
+const weeklyPool = { poolType: 'GXU_WEEKLY', percentageUsed: 0.1272559,
+  gxu: { windowRefreshesAt: '2026-12-11T06:44:55.906601Z' } };
+const fiveHourPool = { poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.14,
+  gxu: { windowRefreshesAt: '2026-12-06T16:44:55.906529Z' } };
+
+function graphqlQuota(pools: unknown) {
+  return { data: { viewer: { if_can_see_usage_limits: {
+    rpcs: { getUsageInfo: { pools } },
+    if_extra_usage_enabled: { rpcs: { getUsageInfo: { pools: [{ poolType: 'GXU_WEEKLY', remainingCredits: '42' }] } } },
+  } } } };
+}
+
+describe('Gemini Web GraphQL quota', () => {
+  it.each(['', '/u/12'])('identifies quota queries at %s', prefix => {
+    const url = new URL('https://gemini.google.com' + prefix + queryPath);
+    url.searchParams.set('variables', JSON.stringify({ includeUsageLimits: true }));
+    expect(adapter.matchEndpoint(url)).toEqual({ endpoint: 'executeQuery', required: true });
+    expect(isGeminiQuotaRequest(url)).toBe(true);
+    url.pathname += 'V2';
+    expect(adapter.matchEndpoint(url)).toEqual({ endpoint: 'changed', required: true });
+    expect(isGeminiQuotaRequest(url)).toBe(true);
+    url.hostname = 'example.com';
+    expect(isGeminiQuotaRequest(url)).toBe(false);
+    expect(adapter.matchEndpoint(url)).toBeNull();
+  });
+
+  it.each([undefined, '{secret-input', 'null', '[{"includeUsageLimits":true}]', '{"includeUsageLimits":"true"}',
+    '{"includeUsageLimits":false}', '{"nested":{"includeUsageLimits":true}}'])('keeps unrelated GraphQL optional with variables %s', variables => {
+    const url = new URL('https://gemini.google.com' + queryPath);
+    if (variables !== undefined) url.searchParams.set('variables', variables);
+    expect(adapter.matchEndpoint(url)).toEqual({ endpoint: 'executeQuery', required: false });
+    expect(isGeminiQuotaRequest(url)).toBe(false);
+    url.pathname += 'V2';
+    expect(adapter.matchEndpoint(url)).toBeNull();
+  });
+
+  it('finds quota in rearranged patches and pools and ignores the adjacent credit pools', () => {
+    const patch = { data: { getG1Interventions: { interventionEntries: [] } } };
+    const unknownPool = { poolType: 'GXU_FUTURE', percentageUsed: 'ignored' };
+    const expected = { turns: [], quota: {
+      window5h: { percentUsed: 14, resetAt: Date.parse('2026-12-06T16:44:55.906Z') },
+      weekly: { percentUsed: 12.7256, resetAt: Date.parse('2026-12-11T06:44:55.906Z') },
+    } };
+    expect(adapter.parse('executeQuery', JSON.stringify([patch, graphqlQuota([weeklyPool, unknownPool, fiveHourPool])]),
+      queryTimestamp, true)).toEqual(expected);
+    const reversed = JSON.stringify([graphqlQuota([fiveHourPool, weeklyPool, unknownPool]), patch]);
+    expect(adapter.parse('executeQuery', ")]}'\n" + reversed, queryTimestamp, true)).toEqual(expected);
+    expect(adapter.parse('executeQuery', JSON.stringify(graphqlQuota([fiveHourPool, weeklyPool])), queryTimestamp, true)).toEqual(expected);
+  });
+
+  it('reports unavailable quota for missing, null, or empty limits', () => {
+    for (const value of [
+      { data: { viewer: {} } }, { data: { viewer: { if_can_see_usage_limits: null } } }, graphqlQuota([]),
+    ]) {
+      expect(adapter.parse('executeQuery', JSON.stringify(value), queryTimestamp, true)).toEqual({ turns: [], quota: null });
+    }
+  });
+
+  it('ignores a non-quota payload and malformed unrelated responses', () => {
+    expect(adapter.parse('executeQuery', '{private-content', queryTimestamp)).toEqual({ turns: [] });
+    const unrelated = { data: { viewer: { if_extra_usage_enabled: {
+      rpcs: { getUsageInfo: { pools: [weeklyPool] } },
+    } } } };
+    expect(adapter.parse('executeQuery', JSON.stringify(unrelated), queryTimestamp)).toEqual({ turns: [] });
+  });
+
+  it('accepts zero and nine fractional digits with an offset, and skips unavailable or skewed resets', () => {
+    const payload = graphqlQuota([
+      { ...fiveHourPool, gxu: { windowRefreshesAt: '2026-12-06T22:00:00.001Z' } },
+      { ...fiveHourPool, gxu: null },
+      { ...fiveHourPool, gxu: { windowRefreshesAt: null } },
+      { ...weeklyPool, percentageUsed: 0, gxu: { windowRefreshesAt: '2026-12-11T14:44:55.906601789+08:00' } },
+    ]);
+    expect(adapter.parse('executeQuery', JSON.stringify(payload), queryTimestamp, true)).toEqual({
+      turns: [], quota: { weekly: { percentUsed: 0, resetAt: Date.parse('2026-12-11T06:44:55.906Z') } },
+    });
+  });
+
+  it.each(['2026-02-30T06:44:55Z', '2026-12-11T06:44:55', '2026-12-11T06:44:55.0123456789Z',
+    '2026-12-11T06:44:55+08:70', 1_800_000_000_000])('rejects invalid quota timestamps %s', windowRefreshesAt => {
+    const wire = JSON.stringify(graphqlQuota([{ ...weeklyPool, gxu: { windowRefreshesAt } }]));
+    expect(() => adapter.parse('executeQuery', wire, queryTimestamp, true)).toThrow(expect.objectContaining({
+      code: 'PARSE_FAILED', quotaFailure: true, message: expect.stringContaining('windowRefreshesAt'),
+    }));
+  });
+
+  it.each(['0.14', null, -0.01, 1.01])('rejects invalid ratios %s', percentageUsed => {
+    const wire = JSON.stringify(graphqlQuota([{ ...weeklyPool, percentageUsed }]));
+    expect(() => adapter.parse('executeQuery', wire, queryTimestamp, true)).toThrow(expect.objectContaining({
+      code: 'PARSE_FAILED', quotaFailure: true, message: expect.stringContaining('percentageUsed'),
+    }));
+  });
+});
 
 describe('GeminiAdapter', () => {
   it('identifies first-party endpoints, including account-scoped URLs', () => {

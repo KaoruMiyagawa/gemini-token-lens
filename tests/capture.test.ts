@@ -85,6 +85,52 @@ describe('fetch capture', () => {
   });
 });
 
+
+const queryPath = '/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
+const queryFlag = '?variables=%7B%22includeUsageLimits%22%3Atrue%7D';
+
+function queryBody(pools: unknown) {
+  return JSON.stringify([{ data: { intervention: { html: 'private-card-html', url: 'https://example.com/private' } } },
+    { data: { viewer: { if_can_see_usage_limits: { rpcs: { getUsageInfo: { pools } } } } } }]);
+}
+
+describe('GraphQL quota fetch capture', () => {
+  it('preserves the response and reports GraphQL quota for the request account', async () => {
+    const resetAt = Date.now() + 3600_000;
+    const wire = queryBody([{ poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.14,
+      gxu: { windowRefreshesAt: new Date(resetAt).toISOString() } }]);
+    const original = new Response(wire);
+    const report = Promise.withResolvers<unknown>();
+    const fetch = wrapFetch(async () => original, adapter, origin, report.resolve, () => `${origin}/u/2/app`);
+    expect(await fetch(`${origin}/u/17${queryPath}${queryFlag}`)).toBe(original);
+    expect(await original.text()).toBe(wire);
+    await expect(report.promise).resolves.toMatchObject({
+      type: 'quota', account: '17', quota: { window5h: { percentUsed: 14, resetAt } },
+    });
+  });
+
+  it.each([[queryPath, 'PARSE_FAILED'], [queryPath + 'V2', 'ENDPOINT_CHANGED']])(
+    'routes a required failure for %s to the quota account', async (path, code) => {
+      const report = Promise.withResolvers<unknown>();
+      const fetch = wrapFetch(async () => new Response('{private-malformed-content'), adapter,
+        origin, report.resolve, () => `${origin}/u/2/app`);
+      await fetch(`${origin}/u/17${path}${queryFlag}`);
+      const message = await report.promise;
+      expect(message).toMatchObject({ type: 'quota', account: '17', quota: null, error: { code } });
+      expect(JSON.stringify(message)).not.toContain('private-malformed-content');
+    });
+
+  it('silently ignores malformed optional GraphQL responses', async () => {
+    const optionalAdapter = new GeminiAdapter();
+    const parse = vi.spyOn(optionalAdapter, 'parse');
+    const report = vi.fn();
+    const fetch = wrapFetch(async () => new Response('{private-malformed-content'), optionalAdapter, origin, report);
+    await fetch(queryPath + '?variables=%7B%22includeUsageLimits%22%3Afalse%7D');
+    await vi.waitFor(() => expect(parse).toHaveBeenCalledOnce());
+    expect(report).not.toHaveBeenCalled();
+  });
+});
+
 describe('RPC debug diagnostics', () => {
   const quotaEndpoint = `${origin}/u/2468/_/BardChatUi/data/batchexecute?rpcids=qpEbW&account=private-account`;
   const generationPayload = {
@@ -190,6 +236,22 @@ describe('RPC debug diagnostics', () => {
     expect(summary).toHaveProperty(`${fields}.text`, { type: 'string' });
     expect(summary).toHaveProperty('samples.0.items.0.items.0.items.2', { type: 'number' });
     expect(JSON.stringify(summary)).not.toMatch(/private|13579/);
+  });
+
+
+  it('logs only allowlisted fields in the GraphQL quota pool summary', async () => {
+    const page = await loadPage('1');
+    const reset = new Date(Date.now() + 3600_000).toISOString();
+    const wire = queryBody([{ poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.14,
+      gxu: { windowRefreshesAt: reset, id: 'private-reset-id' }, account: 'private-account' }]);
+    await expect(page.capture(`${origin}/u/2468${queryPath}${queryFlag}`, wire)).resolves.toMatchObject({ type: 'quota' });
+
+    expect(page.log).toHaveBeenCalledExactlyOnceWith('[Gemini Token Lens] RPC response structure', {
+      rpc: 'executeQuery', samples: [{ type: 'array', length: 1, items: [{ type: 'object', fields: {
+        poolType: { type: 'string' }, percentageUsed: { type: 'number' }, windowRefreshesAt: { type: 'string' },
+      } }] }],
+    });
+    expect(JSON.stringify(page.log.mock.calls)).not.toMatch(/private|2468|https?:/);
   });
 
   it('stops logging after the flag is removed', async () => {
