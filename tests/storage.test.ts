@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateMonthToDate, aggregateRollingWindow, aggregateConversation, createUsageLog } from '../src/core/storage';
+import { aggregateMonthToDate, aggregateRollingWindow, aggregateConversation, createUsageLog, currentQuota, quotaStorageKey } from '../src/core/storage';
 import type { UsageEvent } from '../src/core/storage';
 
 const hour = 3_600_000;
@@ -9,6 +9,19 @@ function event(turnId: string, timestamp: number, conversationId = 'a'): UsageEv
   return {
     conversationId, contextLimit: null,
     turn: { turnId, timestamp, model: 'gemini-2.5-flash', inputTokens: 7, thinkingTokens: 3, outputTokens: 5, costUsd: 0.25 },
+  };
+}
+
+function memoryStorage() {
+  const items: Record<string, unknown> = {};
+  return {
+    items,
+    async get(keys?: string | string[] | null) {
+      if (keys == null) return { ...items };
+      return Object.fromEntries([keys].flat().filter(key => Object.hasOwn(items, key)).map(key => [key, items[key]]));
+    },
+    async set(values: Record<string, unknown>) { Object.assign(items, values); },
+    async remove(keys: string | string[]) { for (const key of [keys].flat()) delete items[key]; },
   };
 }
 
@@ -43,30 +56,127 @@ describe('usage aggregation', () => {
 
 describe('the storage event log', () => {
   it('serializes overlapping writes and keeps the first persisted version of each turn', async () => {
-    const persisted: Record<string, unknown> = {};
-    const area = {
-      async get(keys?: string | string[] | null) {
-        if (keys == null) return { ...persisted };
-        return Object.fromEntries([keys].flat().map(key => [key, persisted[key]]));
-      },
-      async set(values: Record<string, unknown>) { Object.assign(persisted, values); },
-    };
-    const log = createUsageLog(area);
+    const log = createUsageLog(memoryStorage());
     const first = event('first', now);
     const second = event('second', now + 1);
-    await Promise.all([log.append([first]), log.append([event('first', now + 2), second])]);
+    await Promise.all([log.append([first], { now }), log.append([event('first', now + 2), second], { now })]);
     expect((await log.read()).events).toEqual([first, second]);
   });
 
   it('rejects a write failure and still allows the next turn to be saved', async () => {
     let fail = true;
     const area = {
-      async get() { return {}; },
+      ...memoryStorage(),
       async set() { if (fail) throw new Error('QUOTA_BYTES'); },
     };
     const log = createUsageLog(area);
     await expect(log.append([event('first', now)])).rejects.toThrow('QUOTA_BYTES');
     fail = false;
     await expect(log.append([event('second', now)])).resolves.toBeUndefined();
+  });
+
+  it('prunes before the seven-day cutoff at month start while retaining the boundary and all active conversations', async () => {
+    const monthStart = new Date(2026, 11, 1).getTime();
+    const cutoff = monthStart - 168 * hour;
+    const expired = event('expire', cutoff - 1, 'closed');
+    const boundary = event('boundary', cutoff, 'closed');
+    const previousMonth = event('november', monthStart - 1, 'closed');
+    const active = event('active', cutoff - 2, 'open');
+    const fresh = event('new', monthStart, 'new');
+    const log = createUsageLog(memoryStorage());
+    await log.append([expired, boundary, previousMonth, active], { now: cutoff });
+    await log.append([fresh], { now: monthStart, activeConversations: async () => new Set(['open']) });
+    const { events } = await log.read();
+    expect(events).toEqual([boundary, previousMonth, active, fresh]);
+    const before = [expired, boundary, previousMonth, active, fresh];
+    expect(aggregateMonthToDate(events, monthStart)).toEqual(aggregateMonthToDate(before, monthStart));
+    for (const hours of [5, 168] as const) {
+      expect(aggregateRollingWindow(events, hours, monthStart)).toEqual(aggregateRollingWindow(before, hours, monthStart));
+    }
+  });
+
+  it('preserves turns on the month boundary, deduplicates retries and never restores a pruned historical event', async () => {
+    const monthStart = new Date(2026, 11, 1).getTime();
+    const later = new Date(2026, 11, 20).getTime();
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const expired = event('expired', monthStart - 1, 'closed');
+    const boundary = event('boundary', monthStart, 'closed');
+    await log.append([expired, boundary], { now: monthStart });
+    const updatedBoundary = { ...boundary, turn: { ...boundary.turn, inputTokens: 88 } };
+    await Promise.all([
+      log.append([updatedBoundary, expired], { now: later }),
+      log.append([event('new', later)], { now: later }),
+    ]);
+    await log.append([expired], { now: later });
+    expect((await log.read()).events).toEqual([boundary, event('new', later)]);
+  });
+
+  it('uses the active conversation snapshot taken after the storage scan', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const old = event('old', now - 1_000 * hour, 'opens-during-scan');
+    await log.append([old], { now: old.turn.timestamp });
+    const active = new Set<string>();
+    const read = area.get;
+    area.get = async keys => {
+      const items = await read(keys);
+      active.add(old.conversationId);
+      return items;
+    };
+    const fresh = event('new', now);
+    await log.append([fresh], { now, activeConversations: () => new Set(active) });
+    expect((await log.read()).events).toEqual([old, fresh]);
+  });
+
+  it('reports a failed cleanup without dropping an otherwise valid incoming turn', async () => {
+    const log = createUsageLog(memoryStorage());
+    const old = event('old', now - 1_000 * hour, 'maybe-open');
+    const fresh = event('fresh', now);
+    await log.append([old], { now: old.turn.timestamp });
+    await expect(log.append([fresh], { now, activeConversations: async () => { throw new Error('tabs unavailable'); } }))
+      .rejects.toThrow('Unable to identify active Gemini conversations');
+    expect((await log.read()).events).toEqual([old, fresh]);
+  });
+});
+
+describe('persistent account quota', () => {
+  it('hydrates by account and hides windows at or after their exact reset time', async () => {
+    const area = memoryStorage();
+    const writer = createUsageLog(area);
+    const window5h = { percentUsed: 0, resetAt: now + hour };
+    const weekly = { percentUsed: 45.5, resetAt: now + 168 * hour };
+    await writer.saveQuota('1', now, { window5h, weekly }, now);
+    const reloaded = createUsageLog(area);
+    expect(currentQuota(await reloaded.readQuota('1'), now)).toEqual({ window5h, weekly });
+    expect(currentQuota(await reloaded.readQuota('1'), now + hour)).toEqual({ weekly });
+    expect(currentQuota(await reloaded.readQuota('1'), now + 168 * hour)).toBeNull();
+    expect(currentQuota(await reloaded.readQuota('0'), now)).toBeNull();
+    expect(Object.keys(area.items)).toEqual([quotaStorageKey('1')]);
+    expect((await reloaded.read()).events).toEqual([]);
+  });
+
+  it('serializes concurrent partial readings, keeps each newest valid window and skips empty or expired writes', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const window5h = { percentUsed: 17, resetAt: now + hour };
+    const weekly = { percentUsed: 32, resetAt: now + 168 * hour };
+    await Promise.all([
+      log.saveQuota('2', now + 2, { window5h }, now + 2),
+      log.saveQuota('2', now + 1, { window5h: { ...window5h, percentUsed: 99 }, weekly }, now + 2),
+      log.saveQuota('2', now + 3, null, now + 3),
+      log.saveQuota('2', now + 3, { window5h: { percentUsed: 55, resetAt: now } }, now + 3),
+    ]);
+    expect(currentQuota(await log.readQuota('2'), now + 3)).toEqual({ window5h, weekly });
+    await log.saveQuota('3', now, null, now);
+    expect(Object.keys(area.items)).toEqual([quotaStorageKey('2')]);
+  });
+
+  it('rejects a future observation without preventing a subsequent valid write', async () => {
+    const log = createUsageLog(memoryStorage());
+    const weekly = { percentUsed: 24, resetAt: now + 168 * hour };
+    await expect(log.saveQuota('2', now + hour, { weekly }, now)).rejects.toThrow('Invalid Gemini quota observation time');
+    await log.saveQuota('2', now, { weekly }, now);
+    expect(currentQuota(await log.readQuota('2'), now)).toEqual({ weekly });
   });
 });

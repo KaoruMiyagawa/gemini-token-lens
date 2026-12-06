@@ -1,4 +1,5 @@
 import type { CaptureResult, CapturedQuota, CapturedTurn, SiteAdapter } from './SiteAdapter';
+import { GeminiRpcDebug } from './GeminiRpcDebug';
 
 type GeminiEndpoint = 'StreamGenerate' | 'batchexecute';
 type WireContext = {
@@ -19,7 +20,7 @@ export function geminiConversationId(pathname: string): string | null {
 }
 
 export function geminiAccountId(url: URL): string | undefined {
-  return /^\/u\/(\d+)(?:\/|$)/.exec(url.pathname)?.[1] ?? /^(\d+)$/.exec(url.searchParams.get('authuser') ?? '')?.[1];
+  return /^\/u\/(\d{1,10})(?:\/|$)/.exec(url.pathname)?.[1] ?? /^(\d{1,10})$/.exec(url.searchParams.get('authuser') ?? '')?.[1];
 }
 
 export function isGeminiQuotaRequest(url: URL): boolean {
@@ -29,6 +30,8 @@ export function isGeminiQuotaRequest(url: URL): boolean {
 
 export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
   readonly platform = 'gemini';
+
+  constructor(private readonly isRpcDebugEnabled?: () => boolean) {}
 
   matchEndpoint(url: URL): ReturnType<SiteAdapter<GeminiEndpoint>['matchEndpoint']> {
     if (url.origin !== GEMINI_ORIGIN || !url.pathname.includes('/_/BardChatUi/data/')) return null;
@@ -44,6 +47,9 @@ export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
 
   parse(endpoint: GeminiEndpoint, body: string, timestamp: number, required = false): CaptureResult {
     const stream = endpoint === 'StreamGenerate';
+    const debug = this.isRpcDebugEnabled?.()
+      ? new GeminiRpcDebug(this.isRpcDebugEnabled, stream ? 'StreamGenerate' : required ? quotaRpc : undefined)
+      : undefined;
     let confirmed = stream || required;
     let readingQuota = false;
     let quota: CaptureResult['quota'];
@@ -58,13 +64,14 @@ export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
           if (!stream && row[1] === quotaRpc) {
             confirmed = true;
             readingQuota = true;
-            const reading = row[2] === null ? null : readQuota(readRpcPayload(row[2], quotaRpc), timestamp);
+            const payload = readRpcPayload(row[2], quotaRpc, debug);
+            const reading = payload === null ? null : readQuota(payload, timestamp);
             quota = reading === null ? quota ?? null : { ...quota, ...reading };
             readingQuota = false;
             continue;
           }
           if (!stream && typeof row[1] === 'string' && historyRpcs.has(row[1])) continue;
-          const payload = stream ? readRpcPayload(row[2], 'wrb.fr') : readUnclassifiedPayload(row[2]);
+          const payload = stream ? readRpcPayload(row[2], 'wrb.fr', debug) : readUnclassifiedPayload(row[2]);
 
           const inherited = streamContext;
           if (stream) streamContext = readContext(payload, inherited);
@@ -86,6 +93,8 @@ export class GeminiAdapter implements SiteAdapter<GeminiEndpoint> {
       throw Object.assign(new Error(`${endpoint}: ${errorMessage(cause)}`, { cause }), {
         code: 'PARSE_FAILED' as const, quotaFailure: readingQuota || (!stream && required && quota === undefined),
       });
+    } finally {
+      debug?.log();
     }
   }
 }
@@ -107,11 +116,17 @@ function parseJson(json: string, label: string): unknown {
   }
 }
 
-function readRpcPayload(value: unknown, rpc: string): unknown {
-  if (typeof value !== 'string') throw new Error(`${rpc} payload is missing or is not a JSON string`);
-  const payload = parseJson(value, `${rpc} payload`);
-  if (!Array.isArray(payload) && !isRecord(payload)) throw new Error(`${rpc} payload must be an object or array`);
-  return payload;
+function readRpcPayload(value: unknown, rpc: 'wrb.fr' | typeof quotaRpc, debug?: GeminiRpcDebug): unknown {
+  let payload = value;
+  try {
+    if (rpc === quotaRpc && value === null) return null;
+    if (typeof value !== 'string') throw new Error(`${rpc} payload is missing or is not a JSON string`);
+    payload = parseJson(value, `${rpc} payload`);
+    if (!Array.isArray(payload) && !isRecord(payload)) throw new Error(`${rpc} payload must be an object or array`);
+    return payload;
+  } finally {
+    debug?.observe(rpc === quotaRpc ? quotaRpc : 'StreamGenerate', payload);
+  }
 }
 
 function readUnclassifiedPayload(value: unknown): unknown {

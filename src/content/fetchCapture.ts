@@ -7,6 +7,7 @@ export function wrapFetch<Endpoint extends string>(
   adapter: SiteAdapter<Endpoint>,
   getBaseUrl: string | (() => string),
   report: (message: CaptureMessage) => void,
+  getPageUrl?: () => string,
 ): typeof fetch {
   return function (this: unknown, ...args: Parameters<typeof fetch>) {
     const pending = Reflect.apply(originalFetch, this, args);
@@ -17,7 +18,7 @@ export function wrapFetch<Endpoint extends string>(
     const match = url && adapter.matchEndpoint(url);
     if (!match) return pending;
     const { endpoint, required } = match;
-    const account = geminiAccountId(url) ?? geminiAccountId(new URL(base)) ?? '0';
+    const account = geminiAccountId(url) ?? geminiAccountId(new URL(getPageUrl?.() ?? base)) ?? '0';
     const quotaRequested = endpoint !== 'StreamGenerate' && required && isGeminiQuotaRequest(url);
     const reportQuota = (quota: CapturedQuota, observedAt: number) =>
       report({ channel: CAPTURE_CHANNEL, type: 'quota', account, quota, observedAt });

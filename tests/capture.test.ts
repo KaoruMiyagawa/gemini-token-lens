@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GeminiAdapter } from '../src/adapters/GeminiAdapter';
 import { wrapFetch } from '../src/content/fetchCapture';
 import { CAPTURE_CHANNEL, captureMessageSchema } from '../src/content/captureMessage';
@@ -54,6 +54,14 @@ describe('fetch capture', () => {
     } });
   });
 
+  it('uses the page account as fallback even if the document base omits that account', async () => {
+    const report = Promise.withResolvers<unknown>();
+    const fetch = wrapFetch(async () => new Response('[["wrb.fr","qpEbW",null]]'), adapter,
+      `${origin}/`, report.resolve, () => `${origin}/u/2/app/conversation`);
+    await fetch('_/BardChatUi/data/batchexecute?rpcids=qpEbW');
+    await expect(report.promise).resolves.toMatchObject({ type: 'quota', account: '2' });
+  });
+
   it('keeps ordinary batchexecute network failures out of capture status', async () => {
     const reports: unknown[] = [];
     const res = new Response('unavailable', { status: 503 });
@@ -74,6 +82,133 @@ describe('fetch capture', () => {
     const recovered = await second.promise;
     expect(recovered).toMatchObject({ type: 'quota', account: '2', quota: null });
     expect(recovered).not.toHaveProperty('error');
+  });
+});
+
+describe('RPC debug diagnostics', () => {
+  const quotaEndpoint = `${origin}/u/2468/_/BardChatUi/data/batchexecute?rpcids=qpEbW&account=private-account`;
+  const generationPayload = {
+    conversationId: 'c_private-conversation', responseId: 'r_private-response', modelVersion: 'gemini-3.8-flash',
+    text: 'private prompt and reply', 'private.email@example.com': 'private cookie',
+    usageMetadata: { promptTokenCount: 13579, candidatesTokenCount: 86420, thoughtsTokenCount: 64280 },
+  };
+  const generationWire = JSON.stringify([['wrb.fr', 'private-rpc-id', JSON.stringify(generationPayload)]]);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function loadPage(flag: string | null) {
+    let value = flag;
+    const log = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const getItem = vi.fn((key: string) => key === 'gemini-token-lens:debug' ? value : null);
+    let response: Response;
+    let report: ReturnType<typeof Promise.withResolvers<unknown>>;
+    const page = { fetch: async (_url: string) => response, localStorage: { getItem }, location: { href: `${origin}/app` },
+      postMessage: (message: unknown) => report.resolve(message) };
+    vi.stubGlobal('window', page);
+    vi.stubGlobal('document', { baseURI: origin });
+    vi.resetModules();
+    await import('../src/content/main');
+    return {
+      log, getItem,
+      setFlag: (newFlag: string | null) => { value = newFlag; },
+      async capture(url: string, wire: string) {
+        response = new Response(wire);
+        report = Promise.withResolvers<unknown>();
+        expect(await page.fetch(url)).toBe(response);
+        return report.promise;
+      },
+    };
+  }
+
+  it.each([null, '0', 'true', '01', ' 1'])('keeps diagnostics off when the page starts with %s', async flag => {
+    const page = await loadPage(flag);
+    const parse = vi.spyOn(JSON, 'parse');
+    page.setFlag('1');
+    await expect(page.capture(endpoint, generationWire)).resolves.toMatchObject({ type: 'usage' });
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(page.getItem.mock.calls).toEqual([['gemini-token-lens:debug']]);
+    expect(page.log).not.toHaveBeenCalled();
+  });
+
+  it('logs one redacted structural summary for generation and for quota', async () => {
+    const page = await loadPage('1');
+    const resetSeconds = Math.floor(Date.now() / 1000) + 3600;
+    const quotaWire = JSON.stringify([['wrb.fr', 'private-batch-rpc', null],
+      ['wrb.fr', 'qpEbW', JSON.stringify([[[[1, 2], 1, 31.385, [resetSeconds]]]])]]);
+    await expect(page.capture(endpoint, generationWire)).resolves.toMatchObject({ type: 'usage' });
+    await expect(page.capture(quotaEndpoint, quotaWire)).resolves.toMatchObject({ type: 'quota' });
+
+    expect(page.log).toHaveBeenCalledTimes(2);
+    const [generation, quota] = page.log.mock.calls.map(([, summary]) => summary);
+    expect(generation).toMatchObject({ rpc: 'StreamGenerate', samples: [{ type: 'object', fields: {
+      conversationId: { type: 'string' }, usageMetadata: { type: 'object', fields: {
+        promptTokenCount: { type: 'number' }, thoughtsTokenCount: { type: 'number' }, candidatesTokenCount: { type: 'number' },
+      } },
+    } }] });
+    expect(quota).toMatchObject({ rpc: 'qpEbW', samples: [{ type: 'array', length: 1, items: [
+      { type: 'array', length: 1, items: [{ type: 'array', length: 4, items: [
+        { type: 'array', length: 2 }, { type: 'number' }, { type: 'number' }, { type: 'array', length: 1 },
+      ] }] },
+    ] }] });
+    const logged = JSON.stringify(page.log.mock.calls);
+    for (const secret of ['private', origin, 'gemini-3.8-flash', '13579', '86420', '64280', '2468', '31.385', String(resetSeconds)]) {
+      expect(logged).not.toContain(secret);
+    }
+  });
+
+  it('stops logging after the flag is removed', async () => {
+    const page = await loadPage('1');
+    await page.capture(endpoint, generationWire);
+    page.setFlag(null);
+    await page.capture(endpoint, generationWire);
+    expect(page.log).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips diagnostics for unrelated batch RPCs', async () => {
+    const page = await loadPage('1');
+    await expect(page.capture(`${origin}/_/BardChatUi/data/batchexecute?rpcids=other`, generationWire))
+      .resolves.toMatchObject({ type: 'usage' });
+    expect(page.log).not.toHaveBeenCalled();
+  });
+
+  it('keeps the first and last generation samples and bounds wide arrays', async () => {
+    const page = await loadPage('1');
+    const frames = [[null], [0, 1], { ...generationPayload, candidates: Array(100).fill('private text') }]
+      .map(payload => ['wrb.fr', null, JSON.stringify(payload)]);
+    await page.capture(endpoint, JSON.stringify(frames));
+    const summaries = page.log.mock.calls.map(([, summary]) => summary);
+    expect(summaries).toMatchObject([{ samples: [{ type: 'array', length: 1 }, { type: 'object', fields: {
+      candidates: { type: 'array', length: 100, items: Array(8).fill({ type: 'string' }) },
+    } }] }]);
+  });
+
+  it('preserves a parse failure even if the page console throws', async () => {
+    const page = await loadPage('1');
+    page.log.mockImplementationOnce(() => { throw new Error('console override'); });
+    await expect(page.capture(endpoint, '{{')).resolves.toMatchObject({
+      type: 'error', code: 'PARSE_FAILED', message: 'StreamGenerate: RPC response contains invalid JSON',
+    });
+    expect(page.log.mock.calls.map(([, summary]) => summary)).toEqual([
+      { rpc: 'StreamGenerate', samples: [{ type: 'string' }] },
+    ]);
+  });
+
+  it('summarizes malformed target payload types and preserves capture errors', async () => {
+    const page = await loadPage('1');
+    const quotaWire = JSON.stringify([['wrb.fr', 'qpEbW', '{secret-quota-payload']]);
+    const generationWire = JSON.stringify([['wrb.fr', null, '{secret-generation-payload']]);
+    await expect(page.capture(quotaEndpoint, quotaWire)).resolves.toMatchObject({ type: 'quota', account: '2468',
+      quota: null, error: { code: 'PARSE_FAILED', message: 'batchexecute: qpEbW payload contains invalid JSON' },
+    });
+    await expect(page.capture(endpoint, generationWire)).resolves.toMatchObject({ type: 'error', code: 'PARSE_FAILED',
+      message: 'StreamGenerate: wrb.fr payload contains invalid JSON',
+    });
+    expect(page.log.mock.calls.map(([, summary]) => summary)).toEqual([
+      { rpc: 'qpEbW', samples: [{ type: 'string' }] }, { rpc: 'StreamGenerate', samples: [{ type: 'string' }] },
+    ]);
   });
 });
 

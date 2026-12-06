@@ -1,13 +1,12 @@
 import { errorMessage, GEMINI_ORIGIN, geminiAccountId, geminiConversationId } from '../adapters/GeminiAdapter';
-import type { CapturedQuota } from '../adapters/SiteAdapter';
-import { APPEND_USAGE, type AppendResult, type AppendUsage } from '../background/protocol';
+import { APPEND_USAGE, SAVE_QUOTA, type AppendUsage, type SaveQuota, type StorageWriteResult } from '../background/protocol';
 import type { CaptureStatus, WidgetSnapshot } from '../contracts/usage';
 import { calculateTurnCostUsd } from '../core/pricing';
-import { aggregateConversation, aggregateMonthToDate, aggregateRollingWindow, createUsageLog, isUsageStorageKey } from '../core/storage';
+import { aggregateConversation, aggregateMonthToDate, aggregateRollingWindow, createUsageLog, currentQuota,
+  isUsageStorageKey, quotaStorageKey, type QuotaCacheEntry } from '../core/storage';
 import { createWidgetStore } from '../core/widgetStore';
 import { mountWidget } from '../ui/mount';
 import { CAPTURE_CHANNEL, captureMessageSchema } from './captureMessage';
-import type { CaptureFailure } from './captureProtocol';
 
 const log = createUsageLog(chrome.storage.local);
 let data: Awaited<ReturnType<typeof log.read>> = { events: [], subscriptionMonthlyUsd: null };
@@ -17,28 +16,31 @@ let writeError: CaptureStatus | undefined;
 let readRevision = 0;
 let captureRevision = 0;
 let feeRevision = 0;
-const quotaByAccount = new Map<string, { observedAt: number; quota: CapturedQuota; error?: CaptureFailure }>();
+let quotaReadRevision = 0;
+let quotaReadAccount: string | undefined;
+let quotaReadError: { account: string; status: CaptureStatus } | undefined;
+const quotas = new Map<string, QuotaCacheEntry>();
+const transientQuotaStatus = new Map<string, { observedAt: number; status?: CaptureStatus }>();
 
-function currentQuota(quota: CapturedQuota | undefined, now: number): CapturedQuota {
-  const window5h = quota?.window5h;
-  const weekly = quota?.weekly;
-  const current: NonNullable<CapturedQuota> = {};
-  if (window5h && window5h.resetAt > now) current.window5h = window5h;
-  if (weekly && weekly.resetAt > now) current.weekly = weekly;
-  return current.window5h || current.weekly ? current : null;
+function currentAccount(): string {
+  return geminiAccountId(new URL(location.href)) ?? '0';
 }
 
 function snapshot(now: number): WidgetSnapshot {
-  const reading = quotaByAccount.get(geminiAccountId(new URL(location.href)) ?? '0');
-  const quotaError: CaptureStatus | undefined = reading?.error && { state: 'error', ...reading.error };
+  const account = currentAccount();
+  const quota = quotas.get(account);
+  const temporary = transientQuotaStatus.get(account);
+  const cachedAt = Math.max(quota?.window5h?.observedAt ?? -1, quota?.weekly?.observedAt ?? -1);
+  const quotaError = temporary && temporary.observedAt >= cachedAt ? temporary.status : undefined;
+  const quotaStorageError = quotaReadError?.account === account ? quotaReadError.status : undefined;
   return {
     platform: 'gemini', subscriptionMonthlyUsd: data.subscriptionMonthlyUsd,
-    status: readError ?? writeError ?? (captureStatus.state === 'error' ? captureStatus : quotaError ?? captureStatus),
+    status: readError ?? writeError ?? quotaStorageError ?? (captureStatus.state === 'error' ? captureStatus : quotaError ?? captureStatus),
     conversation: aggregateConversation(data.events, geminiConversationId(location.pathname)),
     rolling5h: aggregateRollingWindow(data.events, 5, now),
     rolling7d: aggregateRollingWindow(data.events, 168, now),
     monthToDateCostUsd: aggregateMonthToDate(data.events, now),
-    quota: currentQuota(reading?.quota, now),
+    quota: currentQuota(quota, now),
   };
 }
 
@@ -71,6 +73,27 @@ async function refresh() {
   publish(snapshot(Date.now()));
 }
 
+async function refreshQuota() {
+  const account = currentAccount();
+  quotaReadAccount = account;
+  const revision = ++quotaReadRevision;
+  try {
+    const reading = await log.readQuota(account);
+    if (revision !== quotaReadRevision) return;
+    quotas.set(account, reading);
+    quotaReadError = undefined;
+  } catch (cause) {
+    if (revision !== quotaReadRevision) return;
+    quotaReadError = { account, status: { state: 'error', code: 'STORAGE_ERROR', message: `Quota read failed: ${errorMessage(cause)}` } };
+  }
+  publish(snapshot(Date.now()));
+}
+
+async function sendWrite(request: AppendUsage | SaveQuota) {
+  const result: StorageWriteResult | undefined = await chrome.runtime.sendMessage(request);
+  if (!result?.ok) throw new Error(result?.message ?? 'No response from the storage worker');
+}
+
 window.addEventListener('message', event => {
   if (event.source !== window || event.origin !== GEMINI_ORIGIN || event.data?.channel !== CAPTURE_CHANNEL) return;
   const parsed = captureMessageSchema.safeParse(event.data);
@@ -84,10 +107,20 @@ window.addEventListener('message', event => {
   }
   if (parsed.data.type === 'quota') {
     const { account, observedAt, quota, error } = parsed.data;
-    const previous = quotaByAccount.get(account);
-    if (!previous || observedAt >= previous.observedAt) {
-      quotaByAccount.set(account, { observedAt, quota, error });
+    const previous = transientQuotaStatus.get(account);
+    const update: NonNullable<typeof previous> = {
+      observedAt: Math.min(observedAt, Date.now()), status: error && { state: 'error', ...error },
+    };
+    if (!previous || update.observedAt >= previous.observedAt) {
+      transientQuotaStatus.set(account, update);
       publish(snapshot(Date.now()));
+    }
+    if (quota) {
+      void sendWrite({ type: SAVE_QUOTA, account, observedAt, quota }).catch(cause => {
+        if (transientQuotaStatus.get(account) !== update) return;
+        update.status = { state: 'error', code: 'STORAGE_ERROR', message: `Quota write failed: ${errorMessage(cause)}` };
+        publish(snapshot(Date.now()));
+      });
     }
     return;
   }
@@ -116,8 +149,7 @@ window.addEventListener('message', event => {
   const request: AppendUsage = { type: APPEND_USAGE, events };
   void (async () => {
     try {
-      const result: AppendResult | undefined = await chrome.runtime.sendMessage(request);
-      if (!result?.ok) throw new Error(result?.message ?? 'No response from the usage log worker');
+      await sendWrite(request);
       if (revision === captureRevision && !pricingError) captureStatus = { state: 'live' };
       await refresh();
     } catch (cause) {
@@ -129,8 +161,11 @@ window.addEventListener('message', event => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && Object.keys(changes).some(isUsageStorageKey)) void refresh();
+  if (area !== 'local') return;
+  if (Object.hasOwn(changes, quotaStorageKey(currentAccount()))) void refreshQuota();
+  if (Object.keys(changes).some(isUsageStorageKey)) void refresh();
 });
+void refreshQuota();
 void refresh();
 
 const host = document.createElement('div');
@@ -176,7 +211,10 @@ const observer = new MutationObserver(syncMount);
 observer.observe(document, { subtree: true, childList: true, attributeFilter: ['contenteditable', 'role'] });
 syncMount();
 
-const updateTimeAndRoute = () => publish(snapshot(Date.now()));
+const updateTimeAndRoute = () => {
+  if (currentAccount() !== quotaReadAccount) void refreshQuota();
+  publish(snapshot(Date.now()));
+};
 window.navigation?.addEventListener('currententrychange', updateTimeAndRoute);
 window.addEventListener('pageshow', updateTimeAndRoute);
 document.addEventListener('visibilitychange', updateTimeAndRoute);
