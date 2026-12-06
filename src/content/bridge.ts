@@ -1,4 +1,5 @@
-import { errorMessage, GEMINI_ORIGIN, geminiConversationId } from '../adapters/GeminiAdapter';
+import { errorMessage, GEMINI_ORIGIN, geminiAccountId, geminiConversationId } from '../adapters/GeminiAdapter';
+import type { CapturedQuota } from '../adapters/SiteAdapter';
 import { APPEND_USAGE, type AppendResult, type AppendUsage } from '../background/protocol';
 import type { CaptureStatus, WidgetSnapshot } from '../contracts/usage';
 import { calculateTurnCostUsd } from '../core/pricing';
@@ -6,6 +7,7 @@ import { aggregateConversation, aggregateMonthToDate, aggregateRollingWindow, cr
 import { createWidgetStore } from '../core/widgetStore';
 import { mountWidget } from '../ui/mount';
 import { CAPTURE_CHANNEL, captureMessageSchema } from './captureMessage';
+import type { CaptureFailure } from './captureProtocol';
 
 const log = createUsageLog(chrome.storage.local);
 let data: Awaited<ReturnType<typeof log.read>> = { events: [], subscriptionMonthlyUsd: null };
@@ -15,15 +17,28 @@ let writeError: CaptureStatus | undefined;
 let readRevision = 0;
 let captureRevision = 0;
 let feeRevision = 0;
+const quotaByAccount = new Map<string, { observedAt: number; quota: CapturedQuota; error?: CaptureFailure }>();
+
+function currentQuota(quota: CapturedQuota | undefined, now: number): CapturedQuota {
+  const window5h = quota?.window5h;
+  const weekly = quota?.weekly;
+  const current: NonNullable<CapturedQuota> = {};
+  if (window5h && window5h.resetAt > now) current.window5h = window5h;
+  if (weekly && weekly.resetAt > now) current.weekly = weekly;
+  return current.window5h || current.weekly ? current : null;
+}
 
 function snapshot(now: number): WidgetSnapshot {
+  const reading = quotaByAccount.get(geminiAccountId(new URL(location.href)) ?? '0');
+  const quotaError: CaptureStatus | undefined = reading?.error && { state: 'error', ...reading.error };
   return {
     platform: 'gemini', subscriptionMonthlyUsd: data.subscriptionMonthlyUsd,
-    status: readError ?? writeError ?? captureStatus,
+    status: readError ?? writeError ?? (captureStatus.state === 'error' ? captureStatus : quotaError ?? captureStatus),
     conversation: aggregateConversation(data.events, geminiConversationId(location.pathname)),
     rolling5h: aggregateRollingWindow(data.events, 5, now),
     rolling7d: aggregateRollingWindow(data.events, 168, now),
     monthToDateCostUsd: aggregateMonthToDate(data.events, now),
+    quota: currentQuota(reading?.quota, now),
   };
 }
 
@@ -58,15 +73,25 @@ async function refresh() {
 
 window.addEventListener('message', event => {
   if (event.source !== window || event.origin !== GEMINI_ORIGIN || event.data?.channel !== CAPTURE_CHANNEL) return;
-  const revision = ++captureRevision;
   const parsed = captureMessageSchema.safeParse(event.data);
   if (!parsed.success) {
+    captureRevision++;
     const issue = parsed.error.issues[0];
     captureStatus = { state: 'error', code: 'PARSE_FAILED',
       message: `Invalid capture message at ${issue?.path.join('.') || 'envelope'} (${issue?.code ?? 'invalid'})` };
     publish(snapshot(Date.now()));
     return;
   }
+  if (parsed.data.type === 'quota') {
+    const { account, observedAt, quota, error } = parsed.data;
+    const previous = quotaByAccount.get(account);
+    if (!previous || observedAt >= previous.observedAt) {
+      quotaByAccount.set(account, { observedAt, quota, error });
+      publish(snapshot(Date.now()));
+    }
+    return;
+  }
+  const revision = ++captureRevision;
   if (parsed.data.type === 'error') {
     captureStatus = { state: 'error', code: parsed.data.code, message: parsed.data.message };
     publish(snapshot(Date.now()));
@@ -110,18 +135,28 @@ void refresh();
 
 const host = document.createElement('div');
 host.id = 'gemini-token-lens';
+host.style.display = 'block';
+host.style.minInlineSize = '0';
+host.style.maxInlineSize = '100%';
 const shadowRoot = host.attachShadow({ mode: 'open' });
 const composerSelector = 'rich-textarea [contenteditable="true"], [contenteditable="true"][role="textbox"]';
 let mounted = false;
 
 function syncMount() {
   const composer = document.querySelector(composerSelector);
-  const anchor = composer?.closest('rich-textarea') ?? composer;
+  let anchor = composer?.closest('input-area-v2, input-area') ?? composer?.closest('rich-textarea') ?? composer;
   if (!anchor) {
     host.remove();
     return;
   }
-  if (anchor.nextElementSibling !== host) anchor.after(host);
+  // Keep the host above the composer and out of flex rows and grids that size its controls.
+  while (anchor.parentElement && anchor.parentElement !== document.body) {
+    const layout = getComputedStyle(anchor.parentElement);
+    const horizontalFlex = (layout.display === 'flex' || layout.display === 'inline-flex') && layout.flexDirection.startsWith('row');
+    if (!horizontalFlex && !['grid', 'inline-grid', 'contents'].includes(layout.display)) break;
+    anchor = anchor.parentElement;
+  }
+  if (anchor.previousElementSibling !== host) anchor.before(host);
   if (!mounted) {
     mountWidget(shadowRoot, store);
     mounted = true;

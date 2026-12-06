@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "vite",
     "build": "tsc --noEmit && vite build --mode capture && vite build --mode bridge && vite build --mode worker",
     "test": "vitest run"
   },

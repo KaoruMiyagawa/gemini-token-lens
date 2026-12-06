@@ -37,3 +37,10 @@ npm run build
 等效价按 Gemini Developer API Standard 付费文本档计算，思考用量按输出费率计价。只使用表中已确认的模型费率和长提示词阶梯。Gemini 3.8 Flash 的已公布调价日期按 UTC 切换。该金额未计缓存折扣、音频费率、工具调用费或税费。 [Google 官方 API 定价](https://ai.google.dev/gemini-api/docs/pricing)
 
 Chrome 烟测使用隔离浏览器和拦截的 RPC 测试响应，覆盖扩展加载、响应旁路、用量写入、错误状态和输入框重建。真实登录会话的用量字段可用性仍需实测。
+
+## 2026-12-06 · 批处理与额度采集
+
+- `batchexecute` 的空响应行及已知历史 RPC 跳过用量解析。已确认的生成或额度响应结构损坏时仍报告错误。
+- v1 新增可选的 `WidgetSnapshot.quota`。扩展旁听网页发出的 `qpEbW` 请求，读取计算额度行的 `percentUsed`（0–100）和 `resetAt`（Unix 毫秒），按窗口枚举区分 5 小时和每周额度。缺少读数、窗口未识别或读数已到重置时间时，对应窗口不显示。未获得可用窗口时，`quota` 为 `null`。额度跟随当前标签页的账号，读取错误由该账号的下一次成功响应清除。 [网页 RPC 响应格式](https://github.com/SelectorsHub/Gemini-Usage-Meter#where-the-numbers-come-from)
+- `npm run dev` 启动普通 Vite 网页。打开 `http://localhost:5173/src/ui/preview.html` 即可挂载现有组件。如果前端在该路径添加自己的 HTML，Vite 会直接提供该文件。当前的预览入口为项目根 `index.html`，预览以空日志和 `quota: null` 启动，月费修改保留在预览内存。
+- 扩展将宿主放在 Gemini 输入区上方，避开负责布置编辑器与发送按钮的横向 flex 容器。Chrome 测试页验证了插入前后的编辑器宽度和额度错误恢复。真实登录账号下的窗口枚举和响应覆盖仍需核对。

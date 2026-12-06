@@ -45,4 +45,8 @@ export interface WidgetSnapshot {
   rolling5h: RollingBurnWindow;
   rolling7d: RollingBurnWindow;
   monthToDateCostUsd: number;
+  quota?: {
+    window5h?: { percentUsed: number; resetAt: number };
+    weekly?: { percentUsed: number; resetAt: number };
+  } | null;
 }
