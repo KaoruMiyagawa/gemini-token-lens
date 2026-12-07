@@ -176,9 +176,7 @@ export function ArcGauge({
       <div className="gtl-arc-foot">
         {hovered && rolling.totalTokens > 0 ? (
           <span className="gtl-arc-burn">
-            {rolling.estimated ? '~' : ''}
-            {formatTokens(rolling.totalTokens)} · {rolling.estimated ? '~' : ''}
-            {formatUsd(rolling.totalCostUsd)}
+            {formatTokens(rolling.totalTokens)} · {formatUsd(rolling.totalCostUsd)}
           </span>
         ) : hasQuota ? (
           <span className="gtl-arc-meta">

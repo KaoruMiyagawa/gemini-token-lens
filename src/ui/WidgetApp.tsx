@@ -247,9 +247,11 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       : null;
   const todayTokens = todayBucket?.totalTokens ?? 0;
   const todayUsd = todayBucket?.totalCostUsd ?? 0;
+  const monthTokens = snapshot.monthToDateTokens ?? 0;
 
   const animatedTurnTokens = useAnimatedNumber(turnTotal, 460);
   const animatedTodayTokens = useAnimatedNumber(todayTokens, 460);
+  const animatedMonthTokens = useAnimatedNumber(monthTokens, 460);
   const animatedTurnUsd = useAnimatedNumber(lastTurn?.costUsd ?? 0, 460);
   const animatedTodayUsd = useAnimatedNumber(todayUsd, 460);
   const animatedMonthUsd = useAnimatedNumber(snapshot.monthToDateCostUsd, 460);
@@ -813,15 +815,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   );
   const is5hEstimated = Boolean(snapshot.rolling5h.estimated);
   const is7dEstimated = Boolean(snapshot.rolling7d.estimated);
-  const isMonthEstimated = is7dEstimated || is5hEstimated || isTurnEstimated;
-  const isHeroEstimated =
-    scope === 'turn'
-      ? isTurnEstimated
-      : scope === 'day'
-        ? is7dEstimated
-        : isMonthEstimated;
-
-  const estPrefix = (estimated: boolean) => (estimated ? '~' : '');
+  const hasEstimatedData = isTurnEstimated || is5hEstimated || is7dEstimated;
 
   const lastTurnDelta = snapshot.quota?.lastTurnDelta ?? null;
   const weeklyDelta =
@@ -848,7 +842,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     snapshot.status.state === 'error'
       ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
       : turnTotal > 0
-        ? `Gemini 小猫 · ${isTurnEstimated ? '本轮约' : '本轮'} ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
+        ? `Gemini 小猫 · 本轮 ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
         : quotaAriaParts.length > 0
           ? `Gemini 小猫 · 官方限额 ${quotaAriaParts.join(' · ')}，点击展开，按住可拖动`
           : 'Gemini 小猫 · 等待采集，点击展开，按住可拖动';
@@ -1191,7 +1185,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                           ? (lastTurn?.model ?? 'Gemini')
                           : scope === 'day'
                             ? '近 24 小时累计'
-                            : '本月累计等效费用'}
+                            : '本月累计'}
                       </span>
                     </div>
 
@@ -1200,21 +1194,15 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
                             {turnTotal > 0
-                              ? `${estPrefix(isTurnEstimated)}${formatTokens(animatedTurnTokens)}`
+                              ? formatTokens(animatedTurnTokens)
                               : '0'}
                           </span>
                           <span className="gtl-hero-unit">tokens</span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>
-                            {estPrefix(isTurnEstimated)}
-                            {formatUsd(animatedTurnUsd)}
-                          </span>
+                          <span>{formatUsd(animatedTurnUsd)}</span>
                           <span className="gtl-dot-sep">·</span>
-                          <span>
-                            本月 {estPrefix(isMonthEstimated)}
-                            {formatUsd(animatedMonthUsd)}
-                          </span>
+                          <span>本月 {formatUsd(animatedMonthUsd)}</span>
                         </div>
                       </>
                     ) : scope === 'day' ? (
@@ -1222,53 +1210,38 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
                             {todayTokens > 0
-                              ? `${estPrefix(is7dEstimated)}${formatTokens(animatedTodayTokens)}`
+                              ? formatTokens(animatedTodayTokens)
                               : '0'}
                           </span>
                           <span className="gtl-hero-unit">tokens</span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>
-                            {estPrefix(is7dEstimated)}
-                            {formatUsd(animatedTodayUsd)}
-                          </span>
+                          <span>{formatUsd(animatedTodayUsd)}</span>
                           <span className="gtl-dot-sep">·</span>
-                          <span>
-                            近7日 {estPrefix(is7dEstimated)}
-                            {formatTokens(animated7dTokens)}
-                          </span>
+                          <span>近7日 {formatTokens(animated7dTokens)}</span>
                         </div>
                       </>
                     ) : (
                       <>
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
-                            {estPrefix(isMonthEstimated)}
-                            {formatUsd(animatedMonthUsd)}
+                            {monthTokens > 0
+                              ? formatTokens(animatedMonthTokens)
+                              : '0'}
                           </span>
+                          <span className="gtl-hero-unit">tokens</span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>
-                            近7日 {estPrefix(is7dEstimated)}
-                            {formatTokens(animated7dTokens)} tok
-                          </span>
-                          <span className="gtl-dot-sep">·</span>
-                          <span>
-                            {estPrefix(is7dEstimated)}
-                            {formatUsd(snapshot.rolling7d.totalCostUsd)}
-                          </span>
+                          {snapshot.monthToDateCostUsd > 0 ? (
+                            <>
+                              <span>{formatUsd(animatedMonthUsd)}</span>
+                              <span className="gtl-dot-sep">·</span>
+                            </>
+                          ) : null}
+                          <span>近7日 {formatTokens(animated7dTokens)}</span>
                         </div>
                       </>
                     )}
-
-                    {isHeroEstimated ? (
-                      <span
-                        className="gtl-est-badge"
-                        title="基于可见对话文本估算，不含隐藏系统提示与未展开思考"
-                      >
-                        ~ 可见文本估算
-                      </span>
-                    ) : null}
 
                     {/* Ultra-thin Optical Spectrum Line */}
                     <div className="gtl-spectrum-wrap">
@@ -1293,10 +1266,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         <div className="gtl-spectrum-hover">
                           <span className={`gtl-swatch ${activeSeg.className}`} />
                           <span>{activeSeg.label}</span>
-                          <span>
-                            {estPrefix(isTurnEstimated)}
-                            {formatExactTokens(activeSeg.tokens)}
-                          </span>
+                          <span>{formatExactTokens(activeSeg.tokens)}</span>
                           <span>({formatPercent(activeSeg.share)})</span>
                         </div>
                       ) : null}
@@ -1371,7 +1341,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                                     <span>{seg.label}</span>
                                   </span>
                                   <span className="gtl-tri-val">
-                                    {estPrefix(isTurnEstimated)}
                                     {formatTokens(seg.tokens)}
                                   </span>
                                   <span className="gtl-tri-pct">
@@ -1394,7 +1363,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               </span>
                               <span className="gtl-diag-sub">
                                 {effectiveLimit
-                                  ? `剩余 ${estPrefix(isTurnEstimated)}${formatTokens(remainingTokens)}`
+                                  ? `剩余 ${formatTokens(remainingTokens)}`
                                   : '未设置上限'}
                               </span>
                             </div>
@@ -1412,9 +1381,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                           <div className="gtl-rate-strip">
                             <span className="gtl-rate-label">5h 平均速率</span>
                             <span className="gtl-rate-val">
-                              {estPrefix(is5hEstimated)}
                               {formatTokens(rate5hTokensPerHr)}/h ·{' '}
-                              {estPrefix(is5hEstimated)}
                               {formatUsd(rate5hUsdPerHr)}/h
                             </span>
                           </div>
@@ -1423,12 +1390,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                             rolling5h={snapshot.rolling5h}
                             rolling7d={snapshot.rolling7d}
                           />
-
-                          {isTurnEstimated || is5hEstimated || is7dEstimated ? (
-                            <div className="gtl-est-note">
-                              带 ~ 数值基于可见对话文本估算，不含隐藏系统提示与未展开思考
-                            </div>
-                          ) : null}
                         </div>
                       </div>
                     </div>
@@ -1445,6 +1406,12 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                       <span>{detailOpen ? '收起详细' : '详细速率与诊断'}</span>
                       <span aria-hidden="true">{detailOpen ? '▴' : '▾'}</span>
                     </button>
+
+                    {hasEstimatedData ? (
+                      <div className="gtl-est-note">
+                        Token 为可见文本估算 · 限额为官方实时同步
+                      </div>
+                    ) : null}
                   </>
                 )}
                 </div>

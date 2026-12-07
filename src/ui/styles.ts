@@ -510,27 +510,14 @@ export const WIDGET_STYLES = /* css */ `
   gap: 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--gtl-hairline) transparent;
-  margin-right: -6px;
-  padding-right: 6px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
 .gtl-card-body::-webkit-scrollbar {
-  width: 4px;
-}
-
-.gtl-card-body::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.gtl-card-body::-webkit-scrollbar-thumb {
-  background: var(--gtl-hairline);
-  border-radius: 999px;
-}
-
-.gtl-card-body::-webkit-scrollbar-thumb:hover {
-  background: var(--gtl-ink-muted);
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 @media (max-height: 760px) {
@@ -598,21 +585,14 @@ export const WIDGET_STYLES = /* css */ `
   max-height: min(320px, calc(100% - 52px));
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--gtl-hairline) transparent;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
 .gtl-top-popover-slot::-webkit-scrollbar {
-  width: 4px;
-}
-
-.gtl-top-popover-slot::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.gtl-top-popover-slot::-webkit-scrollbar-thumb {
-  background: var(--gtl-hairline);
-  border-radius: 999px;
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .gtl-scope-pill {
@@ -892,27 +872,13 @@ export const WIDGET_STYLES = /* css */ `
   margin-left: auto;
 }
 
-/* Honest Local Estimation Badge & Footnote */
-.gtl-est-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 9.5px;
-  font-weight: 500;
-  color: var(--gtl-ink-secondary);
-  background: var(--gtl-sub-bg);
-  box-shadow: var(--gtl-sub-rim);
-  padding: 1.5px 7px;
-  border-radius: 999px;
-  margin-top: 6px;
-  cursor: help;
-}
-
+/* Subtle Bottom Footnote for Local Estimation */
 .gtl-est-note {
   font-size: 9.5px;
   line-height: 1.45;
   color: var(--gtl-ink-muted);
   text-align: center;
+  opacity: 0.82;
 }
 
 /* ==========================================================================
