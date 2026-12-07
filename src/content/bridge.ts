@@ -13,8 +13,10 @@ import { CAPTURE_CHANNEL, captureMessageSchema } from './captureMessage';
 import { appAccount, QUOTA_REFRESH_CHANNEL, QUOTA_REFRESH_TIMEOUT_MS, type QuotaRefreshCommand, type QuotaRefreshKind } from './quotaRefresh';
 import { isVisibleReplyStreaming, readLatestVisibleResponseId, readVisibleTurns } from './visibleTurns';
 
-const log = createUsageLog(chrome.storage.local);
-let data: Awaited<ReturnType<typeof log.read>> = { events: [], subscriptionMonthlyUsd: null };
+const log = createUsageLog(chrome.storage.local, () => sendWrite({ type: APPEND_USAGE, events: [] }));
+let data: Awaited<ReturnType<typeof log.read>> = {
+  events: [], subscriptionMonthlyUsd: null, allTimeTokens: 0, allTimeCostUsd: 0, trackingSince: null,
+};
 let captureStatus: CaptureStatus = { state: 'idle' };
 let readError: CaptureStatus | undefined;
 let writeError: CaptureStatus | undefined;
@@ -49,6 +51,9 @@ function snapshot(now: number): WidgetSnapshot {
     rolling7d: aggregateRollingWindow(data.events, 168, now),
     monthToDateCostUsd: aggregateMonthToDate(data.events, now),
     monthToDateTokens: aggregateMonthToDateTokens(data.events, now),
+    allTimeTokens: data.allTimeTokens,
+    allTimeCostUsd: data.allTimeCostUsd,
+    trackingSince: data.trackingSince,
     quota: currentQuota(quota, now),
   };
 }

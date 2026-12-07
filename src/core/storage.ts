@@ -11,7 +11,6 @@ export interface UsageEvent {
 type StorageArea = {
   get(keys?: string | string[] | null): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
-  remove(keys: string | string[]): Promise<void>;
 };
 
 type AppendOptions = {
@@ -21,12 +20,14 @@ type AppendOptions = {
 
 const logPrefix = 'gemini-token-lens:v1:turn:';
 const feeKey = 'gemini-token-lens:v1:subscriptionMonthlyUsd';
+const allTimeKey = 'gemini-token-lens:v1:allTime';
 const quotaPrefix = 'gemini-token-lens:v1:quota:';
 const hourMs = 3_600_000;
 const resetToleranceMs = 60_000;
 const quotaWindows = ['window5h', 'weekly'] as const;
 
 const count = z.int().check(z.nonnegative());
+const cost = z.number().check(z.nonnegative());
 const eventSchema = z.strictObject({
   conversationId: z.string(),
   contextLimit: z.nullable(z.int().check(z.positive())),
@@ -37,10 +38,25 @@ const eventSchema = z.strictObject({
     inputTokens: count,
     thinkingTokens: count,
     outputTokens: count,
-    costUsd: z.number().check(z.nonnegative()),
+    costUsd: cost,
     estimated: z.optional(z.boolean()),
   }),
 });
+
+const contributionSchema = z.strictObject({
+  tokens: count,
+  costUsd: cost,
+  timestamp: count,
+  estimated: z.boolean(),
+});
+const allTimeSchema = z.strictObject({
+  allTimeTokens: count,
+  allTimeCostUsd: cost,
+  trackingSince: z.nullable(count),
+});
+type TurnContribution = z.infer<typeof contributionSchema>;
+type StoredTurn = UsageEvent | TurnContribution;
+type AllTimeUsage = z.infer<typeof allTimeSchema>;
 
 const feeSchema = z.nullable(z.number().check(z.nonnegative()));
 const quotaWindowFields = {
@@ -138,6 +154,47 @@ function officialReplacement(event: UsageEvent): UsageEvent {
   return { ...event, turn: { ...event.turn, estimated: false } };
 }
 
+function readStoredTurns(items: Record<string, unknown>): Map<string, StoredTurn> {
+  const turns = new Map<string, StoredTurn>();
+  for (const [key, value] of Object.entries(items)) {
+    if (!key.startsWith(logPrefix)) continue;
+    const isDetail = typeof value === 'object' && value !== null && 'turn' in value;
+    const parsed = (isDetail ? eventSchema : contributionSchema).safeParse(value);
+    if (!parsed.success) {
+      throw new Error(`Stored turn has an invalid ${parsed.error.issues[0]?.path.join('.') || 'event record'}`);
+    }
+    turns.set(key, parsed.data);
+  }
+  return turns;
+}
+
+function contributionOf(record: StoredTurn): TurnContribution {
+  if (!('turn' in record)) return record;
+  const { inputTokens, thinkingTokens, outputTokens, costUsd, timestamp, estimated } = record.turn;
+  return { tokens: inputTokens + thinkingTokens + outputTokens, costUsd, timestamp, estimated: estimated === true };
+}
+
+function addContribution(totals: AllTimeUsage, next: TurnContribution, previous?: TurnContribution): AllTimeUsage {
+  return {
+    allTimeTokens: totals.allTimeTokens + (next.tokens - (previous?.tokens ?? 0)),
+    allTimeCostUsd: Math.max(0, totals.allTimeCostUsd + (next.costUsd - (previous?.costUsd ?? 0))),
+    trackingSince: Math.min(totals.trackingSince ?? next.timestamp, next.timestamp),
+  };
+}
+
+function backfillAllTime(turns: Iterable<StoredTurn>): AllTimeUsage {
+  let totals: AllTimeUsage = { allTimeTokens: 0, allTimeCostUsd: 0, trackingSince: null };
+  for (const turn of turns) totals = addContribution(totals, contributionOf(turn));
+  return totals;
+}
+
+function readAllTime(items: Record<string, unknown>): AllTimeUsage | undefined {
+  if (!Object.hasOwn(items, allTimeKey)) return undefined;
+  const parsed = allTimeSchema.safeParse(items[allTimeKey]);
+  if (!parsed.success) throw new Error('Stored Gemini all-time usage has an invalid total record');
+  return parsed.data;
+}
+
 export function validateSubscriptionFee(value: unknown): number | null {
   const result = feeSchema.safeParse(value);
   if (!result.success) throw new Error('Subscription monthly fee must be a finite, nonnegative dollar amount or null');
@@ -145,11 +202,11 @@ export function validateSubscriptionFee(value: unknown): number | null {
 }
 
 export function isUsageStorageKey(key: string): boolean {
-  return key === feeKey || key.startsWith(logPrefix);
+  return key === feeKey || key === allTimeKey || key.startsWith(logPrefix);
 }
 
-export function createUsageLog(area: StorageArea) {
-  // The worker owns read-before-write operations for usage events and quota windows.
+export function createUsageLog(area: StorageArea, requestAllTimeInitialization?: () => Promise<void>) {
+  // The worker serializes edits to usage events, their totals, and quota windows.
   let writeTail: Promise<void> = Promise.resolve();
 
   function enqueue(write: () => Promise<void>): Promise<void> {
@@ -168,17 +225,30 @@ export function createUsageLog(area: StorageArea) {
     return parsed.data;
   }
 
+  function initializeAllTime(): Promise<void> {
+    return enqueue(async () => {
+      const items = await area.get(null);
+      if (!readAllTime(items)) {
+        await area.set({ [allTimeKey]: backfillAllTime(readStoredTurns(items).values()) });
+      }
+    });
+  }
+
   return {
     async read() {
-      const items = await area.get(null);
-      const events: UsageEvent[] = [];
-      for (const [key, value] of Object.entries(items)) {
-        if (!key.startsWith(logPrefix)) continue;
-        const parsed = eventSchema.safeParse(value);
-        if (!parsed.success) throw new Error(`Stored turn has an invalid ${parsed.error.issues[0]?.path.join('.') || 'event record'}`);
-        events.push(parsed.data);
+      let items = await area.get(null);
+      let allTime = readAllTime(items);
+      if (!allTime) {
+        await (requestAllTimeInitialization ?? initializeAllTime)();
+        items = await area.get(null);
+        allTime = readAllTime(items);
       }
-      return { events, subscriptionMonthlyUsd: validateSubscriptionFee(items[feeKey] ?? null) };
+      if (!allTime) throw new Error('Gemini all-time usage initialization did not persist');
+      const events: UsageEvent[] = [];
+      for (const record of readStoredTurns(items).values()) {
+        if ('turn' in record) events.push(record);
+      }
+      return { events, subscriptionMonthlyUsd: validateSubscriptionFee(items[feeKey] ?? null), ...allTime };
     },
     readQuota,
     saveQuota(account: string, observedAt: number, quota: CapturedQuota, now?: number): Promise<void> {
@@ -210,6 +280,7 @@ export function createUsageLog(area: StorageArea) {
       });
     },
     append(events: readonly UsageEvent[], options: AppendOptions = {}): Promise<void> {
+      if (events.length === 0) return initializeAllTime();
       const entries = new Map<string, UsageEvent>();
       for (const event of events) {
         const key = `${logPrefix}${event.conversationId}:${event.turn.turnId}`;
@@ -218,18 +289,16 @@ export function createUsageLog(area: StorageArea) {
         else if (previous.turn.estimated && !event.turn.estimated) entries.set(key, officialReplacement(event));
       }
       return enqueue(async () => {
-        if (entries.size === 0) return;
         const now = options.now ?? Date.now();
         const cutoff = Math.min(localMonthStart(now), now - 168 * hourMs);
         const existing = await area.get(null);
-        const expiredEntries: [key: string, conversationId: string][] = [];
-        const estimatedKeys = new Set<string>();
-        for (const [key, value] of Object.entries(existing)) {
-          if (!key.startsWith(logPrefix)) continue;
-          const parsed = eventSchema.safeParse(value);
-          if (!parsed.success) continue;
-          if (parsed.data.turn.estimated) estimatedKeys.add(key);
-          if (parsed.data.turn.timestamp < cutoff) expiredEntries.push([key, parsed.data.conversationId]);
+        const storedTurns = readStoredTurns(existing);
+        const storedTotals = readAllTime(existing);
+        let totals = storedTotals ?? backfillAllTime(storedTurns.values());
+        let initializing = storedTotals === undefined;
+        const expiredEntries: [key: string, event: UsageEvent][] = [];
+        for (const [key, record] of storedTurns) {
+          if ('turn' in record && record.turn.timestamp < cutoff) expiredEntries.push([key, record]);
         }
 
         let active: ReadonlySet<string> | undefined;
@@ -242,24 +311,35 @@ export function createUsageLog(area: StorageArea) {
           }
         }
         if (!cleanupError) {
-          const expiredKeys = expiredEntries.filter(([, conversationId]) => !active?.has(conversationId)).map(([key]) => key);
-          if (expiredKeys.length) {
+          const archived = Object.fromEntries(expiredEntries
+            .filter(([, event]) => !active?.has(event.conversationId))
+            .map(([key, event]) => [key, contributionOf(event)]));
+          if (Object.keys(archived).length) {
             try {
-              // Out-of-window events can be removed even when the subsequent write reaches the storage limit.
-              await area.remove(expiredKeys);
+              // Compact old records in place before appending. The key still guards against retries.
+              await area.set(initializing ? { ...archived, [allTimeKey]: totals } : archived);
+              initializing = false;
             } catch (cause) {
-              cleanupError = new Error('Unable to remove expired Gemini turns', { cause });
+              cleanupError = new Error('Unable to compact expired Gemini turns', { cause });
             }
           }
         }
 
-        const newEvents: Record<string, UsageEvent> = {};
+        const changes: Record<string, StoredTurn> = {};
         for (const [key, event] of entries) {
-          if (!cleanupError && event.turn.timestamp < cutoff && !active?.has(event.conversationId)) continue;
-          if (!Object.hasOwn(existing, key)) newEvents[key] = event;
-          else if (estimatedKeys.has(key) && !event.turn.estimated) newEvents[key] = officialReplacement(event);
+          const stored = storedTurns.get(key);
+          const previous = stored && contributionOf(stored);
+          if (previous && (!previous.estimated || event.turn.estimated)) continue;
+          const keepDetail = !!cleanupError || event.turn.timestamp >= cutoff || active?.has(event.conversationId) === true;
+          if (!stored && !keepDetail) continue;
+          const next = stored ? officialReplacement(event) : event;
+          const contribution = contributionOf(next);
+          changes[key] = keepDetail && (!stored || 'turn' in stored) ? next : contribution;
+          totals = addContribution(totals, contribution, previous);
         }
-        if (Object.keys(newEvents).length > 0) await area.set(newEvents);
+        if (initializing || Object.keys(changes).length) {
+          await area.set({ ...changes, [allTimeKey]: totals });
+        }
         if (cleanupError) throw cleanupError;
       });
     },

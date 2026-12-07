@@ -209,6 +209,129 @@ describe('the storage event log', () => {
   });
 });
 
+describe('persistent all-time usage', () => {
+  const totalsKey = 'gemini-token-lens:v1:allTime';
+  const turnKey = (entry: UsageEvent) => `gemini-token-lens:v1:turn:${entry.conversationId}:${entry.turn.turnId}`;
+  const earlier = new Date(2026, 9, 1).getTime();
+  const old = event('old', earlier);
+  const recent = event('recent', now);
+
+  it('backfills totals and the earliest timestamp from existing events on the first read', async () => {
+    const area = memoryStorage();
+    await area.set({ [turnKey(recent)]: recent, [turnKey(old)]: old });
+    const expected = { allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier };
+
+    expect(await createUsageLog(area).read()).toMatchObject(expected);
+    expect(area.items[totalsKey]).toEqual(expected);
+  });
+
+  it('initializes an empty log with zero totals and no start timestamp', async () => {
+    const area = memoryStorage();
+    const expected = { allTimeTokens: 0, allTimeCostUsd: 0, trackingSince: null };
+
+    expect(await createUsageLog(area).read()).toMatchObject(expected);
+    expect(area.items[totalsKey]).toEqual(expected);
+  });
+
+  it('adds new turns across writes and deduplicates retries by conversation and turn ID', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const other = event('recent', now - 1, 'b');
+    await Promise.all([log.append([recent, recent], { now }), log.append([recent, other], { now })]);
+
+    expect(await createUsageLog(area).read()).toMatchObject({
+      allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: now - 1,
+    });
+  });
+
+  it('applies official replacements by difference and keeps the original tracking start', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const estimate = { ...recent, turn: { ...recent.turn, inputTokens: 40, costUsd: 0.6, estimated: true } };
+    const official = { ...recent, turn: { ...recent.turn, timestamp: now + 1, costUsd: 0.1 } };
+    await log.append([estimate, event('other', now, 'b')], { now });
+    await log.append([official, official, estimate], { now: now + 1 });
+    await log.append([{ ...official, turn: { ...official.turn, inputTokens: 88, costUsd: 1 } }], { now: now + 1 });
+
+    const result = await createUsageLog(area).read();
+    expect(result).toMatchObject({ allTimeTokens: 30, trackingSince: now });
+    expect(result.allTimeCostUsd).toBeCloseTo(0.35);
+    expect(result.events[0]?.turn).toEqual({ ...official.turn, estimated: false });
+  });
+
+  it('clamps a negative floating-point residue after corrections to zero cost', async () => {
+    const log = createUsageLog(memoryStorage());
+    const second = event('second', now);
+    await log.append([
+      { ...recent, turn: { ...recent.turn, costUsd: 0.1, estimated: true } },
+      { ...second, turn: { ...second.turn, costUsd: 0.01, estimated: true } },
+    ], { now });
+    await log.append([
+      { ...recent, turn: { ...recent.turn, costUsd: 0 } },
+      { ...second, turn: { ...second.turn, costUsd: 0 } },
+    ], { now });
+
+    expect(await log.read()).toMatchObject({ allTimeTokens: 30, allTimeCostUsd: 0 });
+  });
+
+  it('backfills on the first append before pruning and does not recount pruned turns', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    await area.set({ [turnKey(old)]: old });
+    await log.append([recent], { now });
+    const reopened = { ...old, turn: { ...old.turn, timestamp: now + 1 } };
+    await createUsageLog(area).append([reopened], { now: now + 1, activeConversations: () => new Set(['a']) });
+
+    expect(await log.read()).toMatchObject({
+      events: [recent], allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier,
+    });
+    expect(area.items[turnKey(old)]).not.toHaveProperty('turn');
+  });
+
+  it('corrects a pruned estimate without restoring its detail or counting the official turn twice', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const estimate = { ...old, turn: { ...old.turn, inputTokens: 60, costUsd: 0.625, estimated: true } };
+    await log.append([estimate], { now: earlier });
+    await log.append([recent], { now });
+    await log.append([old, old], { now });
+
+    expect(await createUsageLog(area).read()).toMatchObject({
+      events: [recent], allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier,
+    });
+  });
+
+  it('preserves totals if cleanup succeeds and the new write is retried after a failure', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    await log.append([old], { now: earlier });
+    const set = area.set;
+    area.set = async changes => {
+      if (Object.hasOwn(changes, turnKey(recent))) throw new Error('QUOTA_BYTES');
+      await set(changes);
+    };
+
+    await expect(log.append([recent], { now })).rejects.toThrow('QUOTA_BYTES');
+    expect(await log.read()).toMatchObject({ events: [], allTimeTokens: 15, allTimeCostUsd: 0.25, trackingSince: earlier });
+    area.set = set;
+    await log.append([recent], { now });
+    expect(await log.read()).toMatchObject({ events: [recent], allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier });
+  });
+
+  it('delegates read migration to the append queue across multiple readers', async () => {
+    const area = memoryStorage();
+    const writer = createUsageLog(area);
+    await area.set({ [turnKey(old)]: old });
+    const initialize = () => writer.append([]);
+    const firstTab = createUsageLog(area, initialize);
+    const secondTab = createUsageLog(area, initialize);
+    await Promise.all([firstTab.read(), writer.append([recent], { now }), secondTab.read()]);
+
+    expect(await firstTab.read()).toMatchObject({ allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier });
+    expect(area.items[totalsKey]).toEqual({ allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier });
+  });
+});
+
 describe('persistent account quota', () => {
   it('hydrates by account and hides windows at or after their exact reset time', async () => {
     const area = memoryStorage();

@@ -76,3 +76,8 @@ location.reload();
 ## 2026-12-07 · V1.1.1 月度 Token
 
 - `WidgetSnapshot` 新增可选的 `monthToDateTokens`。它与 `monthToDateCostUsd` 共用浏览器本地自然月边界，统计从月初到当前时刻的输入、思考和输出 Token，包含官方记录和估算记录。
+
+## 2026-12-07 · 总计 Token 与等效费用
+
+- `WidgetSnapshot` 提供可选的 `allTimeTokens`、`allTimeCostUsd` 和 `trackingSince`。后台使用 `gemini-token-lens:v1:allTime` 保存总计，并在首次读取或追加时从仍存的历史记录回填。空日志的 `trackingSince` 为 `null`。
+- 清理过期明细时保留回合键及其 Token 合计、费用、时间和估算标记。保留的贡献记录用于跨清理周期去重和修正；会话、滚动和月度统计继续读取明细。官方记录覆盖估算时，后台在同一次写入中提交回合更新和总计差值，`trackingSince` 保留最早计入时间。
