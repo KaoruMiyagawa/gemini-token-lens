@@ -747,6 +747,109 @@ export const WIDGET_STYLES = /* css */ `
   padding: 0 4px;
 }
 
+/* Refresh Button & Spin Animation */
+.gtl-refresh-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--gtl-ink-muted);
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, opacity 160ms ease;
+}
+
+.gtl-refresh-btn:hover:not(:disabled) {
+  background: var(--gtl-sub-bg);
+  color: var(--gtl-ink);
+}
+
+.gtl-refresh-btn:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.gtl-refresh-btn[data-state="done"] {
+  color: var(--gtl-good);
+  opacity: 0.95;
+}
+
+.gtl-refresh-icon {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.gtl-refresh-btn[data-state="loading"] .gtl-refresh-icon {
+  animation: gtl-spin 760ms linear infinite;
+}
+
+@keyframes gtl-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Official Quota Delta & Sync Meta Strip */
+.gtl-quota-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 3px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--gtl-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.gtl-quota-delta {
+  font-family: var(--gtl-font-mono);
+  font-size: 10px;
+  color: var(--gtl-ink-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gtl-quota-delta strong {
+  color: var(--gtl-accent);
+  font-weight: 600;
+}
+
+.gtl-sync-age {
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* Honest Local Estimation Badge & Footnote */
+.gtl-est-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--gtl-ink-secondary);
+  background: var(--gtl-sub-bg);
+  box-shadow: var(--gtl-sub-rim);
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  margin-top: 6px;
+  cursor: help;
+}
+
+.gtl-est-note {
+  font-size: 9.5px;
+  line-height: 1.45;
+  color: var(--gtl-ink-muted);
+  text-align: center;
+}
+
 /* ==========================================================================
    Side-by-Side Clear Glass Lens Arc Gauges (5h & Weekly)
    ========================================================================== */

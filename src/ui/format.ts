@@ -48,6 +48,24 @@ export function formatResetCountdown(resetAt: number, now = Date.now()): string 
   return remHours > 0 ? `${days}天 ${remHours}h 后重置` : `${days}天 后重置`;
 }
 
+export function formatSyncAge(observedAt: number, now = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor((now - observedAt) / 1000));
+  if (!Number.isFinite(diffSec) || diffSec < 45) return '刚刚同步';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}小时前`;
+  return `${Math.floor(diffHr / 24)}天前`;
+}
+
+export function formatQuotaDeltaPct(deltaPct: number): string {
+  if (!Number.isFinite(deltaPct) || deltaPct <= 0) return '+0%';
+  if (deltaPct < 0.1) return `+${deltaPct.toFixed(3)}%`;
+  if (deltaPct < 1) return `+${deltaPct.toFixed(2)}%`;
+  if (deltaPct < 10) return `+${Number(deltaPct.toFixed(1))}%`;
+  return `+${Math.round(deltaPct)}%`;
+}
+
 export function formatExactTokens(tokens: number): string {
   const safe = Number.isFinite(tokens) && tokens >= 0 ? Math.round(tokens) : 0;
   return safe.toLocaleString('en-US');

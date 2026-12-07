@@ -78,15 +78,27 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
                 )}
               </span>
               {' · '}
-              <strong>{formatTokens(hoveredBucket.totalTokens)}</strong>
+              <strong>
+                {activeWindow.estimated ? '~' : ''}
+                {formatTokens(hoveredBucket.totalTokens)}
+              </strong>
               {' · '}
-              <span>{formatUsd(hoveredBucket.totalCostUsd)}</span>
+              <span>
+                {activeWindow.estimated ? '~' : ''}
+                {formatUsd(hoveredBucket.totalCostUsd)}
+              </span>
             </>
           ) : (
             <>
-              <strong>{formatTokens(activeWindow.totalTokens)}</strong>
+              <strong>
+                {activeWindow.estimated ? '~' : ''}
+                {formatTokens(activeWindow.totalTokens)}
+              </strong>
               {' · '}
-              <span>{formatUsd(activeWindow.totalCostUsd)}</span>
+              <span>
+                {activeWindow.estimated ? '~' : ''}
+                {formatUsd(activeWindow.totalCostUsd)}
+              </span>
             </>
           )}
         </div>

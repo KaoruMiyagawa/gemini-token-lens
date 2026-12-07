@@ -7,6 +7,7 @@ function buildBuckets(
   windowHours: 5 | 168,
   now: number,
   seedTokens: number[],
+  estimated = false,
 ): RollingBurnWindow {
   const count = windowHours === 5 ? 5 : 7;
   const bucketMs = (windowHours === 5 ? 1 : 24) * 3_600_000;
@@ -25,7 +26,13 @@ function buildBuckets(
     buckets.reduce((acc, b) => acc + b.totalCostUsd, 0).toFixed(4),
   );
 
-  return { windowHours, totalTokens, totalCostUsd, buckets };
+  return {
+    windowHours,
+    totalTokens,
+    totalCostUsd,
+    ...(estimated ? { estimated: true } : {}),
+    buckets,
+  };
 }
 
 function createInitialSnapshot(): WidgetSnapshot {
@@ -74,6 +81,63 @@ function createInitialSnapshot(): WidgetSnapshot {
         percentUsed: 62,
         resetAt: now + (3 * 24 + 14) * 3_600_000,
       },
+      observedAt: now - 120_000,
+      lastTurnDelta: null,
+    },
+  };
+}
+
+function createEstimatedSnapshot(): WidgetSnapshot {
+  const now = Date.now();
+  const rolling5h = buildBuckets(5, now, [640, 1_820, 950, 2_410, 4_280], true);
+  const rolling7d = buildBuckets(
+    168,
+    now,
+    [12_400, 18_200, 9_600, 24_100, 15_800, 21_500, 10_100],
+    true,
+  );
+
+  return {
+    platform: 'gemini',
+    subscriptionMonthlyUsd: 20,
+    status: { state: 'live' },
+    conversation: {
+      conversationId: 'conv-gemini-web-est',
+      contextLimit: 1_000_000,
+      totalInputTokens: 3_420,
+      totalThinkingTokens: 0,
+      totalOutputTokens: 860,
+      totalCostUsd: 0.0129,
+      estimated: true,
+      lastTurn: {
+        turnId: 'turn-est-01',
+        timestamp: now,
+        model: 'gemini-2.5-pro',
+        inputTokens: 3_420,
+        thinkingTokens: 0,
+        outputTokens: 860,
+        costUsd: 0.0129,
+        estimated: true,
+      },
+    },
+    rolling5h,
+    rolling7d,
+    monthToDateCostUsd: 0.84,
+    quota: {
+      window5h: {
+        percentUsed: 39,
+        resetAt: now + (2 * 60 + 18) * 60_000,
+      },
+      weekly: {
+        percentUsed: 62.05,
+        resetAt: now + (3 * 24 + 13) * 3_600_000,
+      },
+      observedAt: now - 15_000,
+      lastTurnDelta: {
+        weeklyDeltaPct: 0.0521,
+        window5hDeltaPct: 1,
+        observedAt: now - 15_000,
+      },
     },
   };
 }
@@ -104,6 +168,37 @@ function createPreviewStore(initial: WidgetSnapshot) {
           : null,
       });
     },
+    async refreshQuota() {
+      await new Promise((resolve) => window.setTimeout(resolve, 650));
+      const now = Date.now();
+      const baseQuota = current.quota ?? createInitialSnapshot().quota!;
+      emit({
+        ...current,
+        quota: {
+          ...baseQuota,
+          window5h: baseQuota.window5h
+            ? {
+                ...baseQuota.window5h,
+                percentUsed: Math.min(100, baseQuota.window5h.percentUsed + 1),
+              }
+            : undefined,
+          weekly: baseQuota.weekly
+            ? {
+                ...baseQuota.weekly,
+                percentUsed: Number(
+                  Math.min(100, baseQuota.weekly.percentUsed + 0.0521).toFixed(4),
+                ),
+              }
+            : undefined,
+          observedAt: now,
+          lastTurnDelta: {
+            weeklyDeltaPct: 0.0521,
+            window5hDeltaPct: 1,
+            observedAt: now,
+          },
+        },
+      });
+    },
   };
 
   return {
@@ -116,7 +211,7 @@ function createPreviewStore(initial: WidgetSnapshot) {
 function DevPreviewApp() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [statusMode, setStatusMode] = useState<
-    'live' | 'quota_only' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED'
+    'live' | 'estimated' | 'quota_only' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED'
   >('live');
   const [hasQuota, setHasQuota] = useState(true);
   const [autoStream, setAutoStream] = useState(false);
@@ -149,16 +244,29 @@ function DevPreviewApp() {
   }, [theme]);
 
   const applyStatus = (
-    mode: 'live' | 'quota_only' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED',
+    mode:
+      | 'live'
+      | 'estimated'
+      | 'quota_only'
+      | 'idle'
+      | 'ENDPOINT_CHANGED'
+      | 'PARSE_FAILED',
   ) => {
     setStatusMode(mode);
     const ctrl = storeRef.current;
     if (!ctrl) return;
     const prev = ctrl.get();
 
+    if (mode === 'estimated') {
+      setHasQuota(true);
+      ctrl.emit(createEstimatedSnapshot());
+      return;
+    }
+
     if (mode === 'quota_only') {
       const now = Date.now();
       setHasQuota(true);
+      const baseQuota = prev.quota ?? createInitialSnapshot().quota!;
       ctrl.emit({
         ...prev,
         status: { state: 'idle' },
@@ -166,15 +274,26 @@ function DevPreviewApp() {
         rolling5h: buildBuckets(5, now, [0, 0, 0, 0, 0]),
         rolling7d: buildBuckets(168, now, [0, 0, 0, 0, 0, 0, 0]),
         monthToDateCostUsd: 0,
-        quota: prev.quota ?? createInitialSnapshot().quota,
+        quota: {
+          ...baseQuota,
+          observedAt: now - 180_000,
+          lastTurnDelta: {
+            weeklyDeltaPct: 0.0521,
+            observedAt: now - 180_000,
+          },
+        },
       });
       return;
     }
 
-    let nextStatus: CaptureStatus;
     if (mode === 'live') {
-      nextStatus = { state: 'live' };
-    } else if (mode === 'idle') {
+      setHasQuota(true);
+      ctrl.emit(createInitialSnapshot());
+      return;
+    }
+
+    let nextStatus: CaptureStatus;
+    if (mode === 'idle') {
       nextStatus = { state: 'idle' };
     } else if (mode === 'ENDPOINT_CHANGED') {
       nextStatus = {
@@ -195,18 +314,6 @@ function DevPreviewApp() {
       ...prev,
       status: nextStatus,
       conversation: mode === 'idle' ? null : prev.conversation ?? seed.conversation,
-      rolling5h:
-        mode === 'live' && prev.rolling5h.totalTokens === 0
-          ? seed.rolling5h
-          : prev.rolling5h,
-      rolling7d:
-        mode === 'live' && prev.rolling7d.totalTokens === 0
-          ? seed.rolling7d
-          : prev.rolling7d,
-      monthToDateCostUsd:
-        mode === 'live' && prev.monthToDateCostUsd === 0
-          ? seed.monthToDateCostUsd
-          : prev.monthToDateCostUsd,
     });
   };
 
@@ -391,7 +498,14 @@ function DevPreviewApp() {
           </button>
           <span style={sepStyle(isDark)} />
           {(
-            ['live', 'quota_only', 'idle', 'ENDPOINT_CHANGED', 'PARSE_FAILED'] as const
+            [
+              'live',
+              'estimated',
+              'quota_only',
+              'idle',
+              'ENDPOINT_CHANGED',
+              'PARSE_FAILED',
+            ] as const
           ).map((m) => (
             <button
               key={m}
@@ -401,13 +515,15 @@ function DevPreviewApp() {
             >
               {m === 'live'
                 ? 'Live'
-                : m === 'quota_only'
-                  ? '仅额度'
-                  : m === 'idle'
-                    ? 'Idle'
-                    : m === 'ENDPOINT_CHANGED'
-                      ? 'Err:协议'
-                      : 'Err:解析'}
+                : m === 'estimated'
+                  ? '估算态'
+                  : m === 'quota_only'
+                    ? '仅额度'
+                    : m === 'idle'
+                      ? 'Idle'
+                      : m === 'ENDPOINT_CHANGED'
+                        ? 'Err:协议'
+                        : 'Err:解析'}
             </button>
           ))}
           <span style={sepStyle(isDark)} />

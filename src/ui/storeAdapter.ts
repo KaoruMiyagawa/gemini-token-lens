@@ -5,6 +5,7 @@ import type { WidgetStore } from '../core/widgetStore';
 export interface PushWidgetStore {
   subscribe: (cb: (s: WidgetSnapshot) => void) => () => void;
   setPlan: (limit: number, monthlyUsd: number) => void;
+  refreshQuota?: () => Promise<void>;
 }
 
 export type MountWidgetStore = WidgetStore | PushWidgetStore;
@@ -54,9 +55,30 @@ export function applyPlanUpdate(
     store.setPlan(limit, monthlyUsd);
     return;
   }
-  if ('setSubscriptionMonthlyUsd' in store && typeof store.setSubscriptionMonthlyUsd === 'function') {
+  if (
+    'setSubscriptionMonthlyUsd' in store &&
+    typeof store.setSubscriptionMonthlyUsd === 'function'
+  ) {
     void store.setSubscriptionMonthlyUsd(monthlyUsd).catch(() => {
       // Errors are surfaced through store status snapshots.
     });
+  }
+}
+
+export function canRefreshQuota(store: MountWidgetStore): boolean {
+  return 'refreshQuota' in store && typeof store.refreshQuota === 'function';
+}
+
+export async function triggerQuotaRefresh(
+  store: MountWidgetStore,
+): Promise<boolean> {
+  if (!('refreshQuota' in store) || typeof store.refreshQuota !== 'function') {
+    return false;
+  }
+  try {
+    await store.refreshQuota();
+    return true;
+  } catch {
+    return false;
   }
 }

@@ -12,6 +12,8 @@ import { PlanPopover } from './components/PlanPopover';
 import {
   formatExactTokens,
   formatPercent,
+  formatQuotaDeltaPct,
+  formatSyncAge,
   formatTokens,
   formatUsd,
   getErrorGuidance,
@@ -20,6 +22,8 @@ import {
 import { LIQUID_LENS_MAP_URI } from './liquidGlassFilter';
 import {
   applyPlanUpdate,
+  canRefreshQuota,
+  triggerQuotaRefresh,
   useWidgetSnapshot,
   type MountWidgetStore,
 } from './storeAdapter';
@@ -185,9 +189,15 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const [catAction, setCatAction] = useState<CatAction>('stand');
   const [catFacing, setCatFacing] = useState<'left' | 'right'>('right');
   const [catFrame, setCatFrame] = useState(0);
+  const [refreshState, setRefreshState] = useState<
+    'idle' | 'loading' | 'done' | 'cooldown'
+  >('idle');
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const hoverTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const refreshDoneTimerRef = useRef<number | null>(null);
+  const refreshCooldownTimerRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -462,8 +472,44 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     return () => {
       if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current);
       if (closeTimerRef.current !== null) clearTimeout(closeTimerRef.current);
+      if (refreshDoneTimerRef.current !== null) {
+        clearTimeout(refreshDoneTimerRef.current);
+      }
+      if (refreshCooldownTimerRef.current !== null) {
+        clearTimeout(refreshCooldownTimerRef.current);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [isOpen]);
+
+  const supportsRefresh = canRefreshQuota(store);
+
+  const handleRefreshQuota = () => {
+    if (!supportsRefresh || refreshState !== 'idle') return;
+    setPinnedOpen(true);
+    setRefreshState('loading');
+    const startedAt = Date.now();
+    void triggerQuotaRefresh(store).then((ok) => {
+      setNowTick(Date.now());
+      const elapsed = Date.now() - startedAt;
+      const remainingCooldown = Math.max(1200, 6000 - elapsed);
+      setRefreshState(ok ? 'done' : 'cooldown');
+      if (ok) {
+        refreshDoneTimerRef.current = window.setTimeout(() => {
+          setRefreshState((curr) => (curr === 'done' ? 'cooldown' : curr));
+        }, 1200);
+      }
+      refreshCooldownTimerRef.current = window.setTimeout(() => {
+        setRefreshState('idle');
+      }, remainingCooldown);
+    });
+  };
 
   // Drag handler: pick up the cat (kicks legs!), slide on sill or free-float anywhere, magnetic snap back
   const handleCatPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
@@ -715,6 +761,39 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       ? dockPos.x < 280
       : Math.abs(dockPos.offsetX) > Math.max(180, rootWidth - 330);
 
+  const isTurnEstimated = Boolean(
+    lastTurn?.estimated ?? snapshot.conversation?.estimated,
+  );
+  const is5hEstimated = Boolean(snapshot.rolling5h.estimated);
+  const is7dEstimated = Boolean(snapshot.rolling7d.estimated);
+  const isMonthEstimated = is7dEstimated || is5hEstimated || isTurnEstimated;
+  const isHeroEstimated =
+    scope === 'turn'
+      ? isTurnEstimated
+      : scope === 'day'
+        ? is7dEstimated
+        : isMonthEstimated;
+
+  const estPrefix = (estimated: boolean) => (estimated ? '~' : '');
+
+  const lastTurnDelta = snapshot.quota?.lastTurnDelta ?? null;
+  const weeklyDelta =
+    lastTurnDelta && lastTurnDelta.weeklyDeltaPct > 0
+      ? lastTurnDelta.weeklyDeltaPct
+      : null;
+  const window5hDelta =
+    lastTurnDelta &&
+    typeof lastTurnDelta.window5hDeltaPct === 'number' &&
+    lastTurnDelta.window5hDeltaPct > 0
+      ? lastTurnDelta.window5hDeltaPct
+      : null;
+  const hasQuotaDelta = weeklyDelta !== null || window5hDelta !== null;
+  const observedAt = snapshot.quota?.observedAt;
+  const syncAgeText =
+    typeof observedAt === 'number' && Number.isFinite(observedAt)
+      ? formatSyncAge(observedAt, nowTick)
+      : null;
+
   const quotaAriaParts: string[] = [];
   if (q5hPct !== null) quotaAriaParts.push(`5h ${Math.round(q5hPct)}%`);
   if (q7dPct !== null) quotaAriaParts.push(`周 ${Math.round(q7dPct)}%`);
@@ -723,7 +802,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     snapshot.status.state === 'error'
       ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
       : turnTotal > 0
-        ? `Gemini 小猫 · 本轮 ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
+        ? `Gemini 小猫 · ${isTurnEstimated ? '本轮约' : '本轮'} ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
         : quotaAriaParts.length > 0
           ? `Gemini 小猫 · 官方限额 ${quotaAriaParts.join(' · ')}，点击展开，按住可拖动`
           : 'Gemini 小猫 · 等待采集，点击展开，按住可拖动';
@@ -882,6 +961,55 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                       </button>
                     ) : null}
 
+                    {supportsRefresh ? (
+                      <button
+                        type="button"
+                        className="gtl-refresh-btn"
+                        data-state={refreshState}
+                        disabled={refreshState !== 'idle'}
+                        aria-label="刷新官方额度"
+                        title={
+                          refreshState === 'loading'
+                            ? '正在刷新官方额度...'
+                            : refreshState === 'done'
+                              ? '官方额度已同步'
+                              : refreshState === 'cooldown'
+                                ? '刚刷新过，请稍候再试'
+                                : '立即刷新官方额度'
+                        }
+                        onClick={handleRefreshQuota}
+                      >
+                        {refreshState === 'done' ? (
+                          <svg
+                            className="gtl-refresh-icon"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M3.5 8.5 6.5 11.5 12.5 4.8" />
+                          </svg>
+                        ) : (
+                          <svg
+                            className="gtl-refresh-icon"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.73" />
+                            <path d="M13.5 2.8v2.7h-2.7" />
+                          </svg>
+                        )}
+                      </button>
+                    ) : null}
+
                     <button
                       type="button"
                       className="gtl-icon-btn"
@@ -1015,14 +1143,22 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                       <>
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
-                            {turnTotal > 0 ? formatTokens(animatedTurnTokens) : '0'}
+                            {turnTotal > 0
+                              ? `${estPrefix(isTurnEstimated)}${formatTokens(animatedTurnTokens)}`
+                              : '0'}
                           </span>
                           <span className="gtl-hero-unit">tokens</span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>{formatUsd(animatedTurnUsd)}</span>
+                          <span>
+                            {estPrefix(isTurnEstimated)}
+                            {formatUsd(animatedTurnUsd)}
+                          </span>
                           <span className="gtl-dot-sep">·</span>
-                          <span>本月 {formatUsd(animatedMonthUsd)}</span>
+                          <span>
+                            本月 {estPrefix(isMonthEstimated)}
+                            {formatUsd(animatedMonthUsd)}
+                          </span>
                         </div>
                       </>
                     ) : scope === 'day' ? (
@@ -1030,31 +1166,53 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
                             {todayTokens > 0
-                              ? formatTokens(animatedTodayTokens)
+                              ? `${estPrefix(is7dEstimated)}${formatTokens(animatedTodayTokens)}`
                               : '0'}
                           </span>
                           <span className="gtl-hero-unit">tokens</span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>{formatUsd(animatedTodayUsd)}</span>
+                          <span>
+                            {estPrefix(is7dEstimated)}
+                            {formatUsd(animatedTodayUsd)}
+                          </span>
                           <span className="gtl-dot-sep">·</span>
-                          <span>近7日 {formatTokens(animated7dTokens)}</span>
+                          <span>
+                            近7日 {estPrefix(is7dEstimated)}
+                            {formatTokens(animated7dTokens)}
+                          </span>
                         </div>
                       </>
                     ) : (
                       <>
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
+                            {estPrefix(isMonthEstimated)}
                             {formatUsd(animatedMonthUsd)}
                           </span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>近7日 {formatTokens(animated7dTokens)} tok</span>
+                          <span>
+                            近7日 {estPrefix(is7dEstimated)}
+                            {formatTokens(animated7dTokens)} tok
+                          </span>
                           <span className="gtl-dot-sep">·</span>
-                          <span>{formatUsd(snapshot.rolling7d.totalCostUsd)}</span>
+                          <span>
+                            {estPrefix(is7dEstimated)}
+                            {formatUsd(snapshot.rolling7d.totalCostUsd)}
+                          </span>
                         </div>
                       </>
                     )}
+
+                    {isHeroEstimated ? (
+                      <span
+                        className="gtl-est-badge"
+                        title="基于可见对话文本估算，不含隐藏系统提示与未展开思考"
+                      >
+                        ~ 可见文本估算
+                      </span>
+                    ) : null}
 
                     {/* Ultra-thin Optical Spectrum Line */}
                     <div className="gtl-spectrum-wrap">
@@ -1079,7 +1237,10 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         <div className="gtl-spectrum-hover">
                           <span className={`gtl-swatch ${activeSeg.className}`} />
                           <span>{activeSeg.label}</span>
-                          <span>{formatExactTokens(activeSeg.tokens)}</span>
+                          <span>
+                            {estPrefix(isTurnEstimated)}
+                            {formatExactTokens(activeSeg.tokens)}
+                          </span>
                           <span>({formatPercent(activeSeg.share)})</span>
                         </div>
                       ) : null}
@@ -1107,6 +1268,32 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                   />
                 </div>
 
+                {/* Official Last-Turn Measured Delta (ΔGXU) & Sync Age */}
+                {hasQuotaDelta || syncAgeText ? (
+                  <div className="gtl-quota-meta-row">
+                    {hasQuotaDelta ? (
+                      <span className="gtl-quota-delta">
+                        上轮实测消耗
+                        {weeklyDelta !== null ? (
+                          <>
+                            {' · '}周{' '}
+                            <strong>{formatQuotaDeltaPct(weeklyDelta)}</strong>
+                          </>
+                        ) : null}
+                        {window5hDelta !== null ? (
+                          <>
+                            {' · '}5h{' '}
+                            <strong>{formatQuotaDeltaPct(window5hDelta)}</strong>
+                          </>
+                        ) : null}
+                      </span>
+                    ) : null}
+                    {syncAgeText ? (
+                      <span className="gtl-sync-age">{syncAgeText}</span>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 {isQuotaOnlyMode ? (
                   <div className="gtl-quota-footnote">
                     当前网页端未下发单轮 Token 明细，已自动切换为官方限额模式
@@ -1128,6 +1315,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                                     <span>{seg.label}</span>
                                   </span>
                                   <span className="gtl-tri-val">
+                                    {estPrefix(isTurnEstimated)}
                                     {formatTokens(seg.tokens)}
                                   </span>
                                   <span className="gtl-tri-pct">
@@ -1150,7 +1338,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               </span>
                               <span className="gtl-diag-sub">
                                 {effectiveLimit
-                                  ? `剩余 ${formatTokens(remainingTokens)}`
+                                  ? `剩余 ${estPrefix(isTurnEstimated)}${formatTokens(remainingTokens)}`
                                   : '未设置上限'}
                               </span>
                             </div>
@@ -1168,7 +1356,9 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                           <div className="gtl-rate-strip">
                             <span className="gtl-rate-label">5h 平均速率</span>
                             <span className="gtl-rate-val">
+                              {estPrefix(is5hEstimated)}
                               {formatTokens(rate5hTokensPerHr)}/h ·{' '}
+                              {estPrefix(is5hEstimated)}
                               {formatUsd(rate5hUsdPerHr)}/h
                             </span>
                           </div>
@@ -1177,6 +1367,12 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                             rolling5h={snapshot.rolling5h}
                             rolling7d={snapshot.rolling7d}
                           />
+
+                          {isTurnEstimated || is5hEstimated || is7dEstimated ? (
+                            <div className="gtl-est-note">
+                              带 ~ 数值基于可见对话文本估算，不含隐藏系统提示与未展开思考
+                            </div>
+                          ) : null}
                         </div>
                       </div>
                     </div>
