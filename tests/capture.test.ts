@@ -109,6 +109,42 @@ describe('GraphQL quota fetch capture', () => {
     });
   });
 
+  it('recovers a real-shaped usage GET when reading the clone aborts after HTTP 200', async () => {
+    const fiveHourReset = Date.now() + 3_600_000;
+    const weeklyReset = Date.now() + 6 * 86_400_000;
+    const wire = queryBody([
+      { poolType: 'GXU_WEEKLY', percentageUsed: 0.14216252, gxu: { windowRefreshesAt: new Date(weeklyReset).toISOString() } },
+      { poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0, gxu: { windowRefreshesAt: new Date(fiveHourReset).toISOString() } },
+    ]);
+    const page = new AbortController();
+    const url = `${origin}/u/1${queryPath}${queryFlag}`;
+    const request = new Request(url, { signal: page.signal, credentials: 'include' });
+    const original = new Response(wire);
+    const cloneWithAbort = new Response(new ReadableStream({
+      start(controller) {
+        page.signal.addEventListener('abort', () => controller.error(page.signal.reason), { once: true });
+      },
+    }));
+    vi.spyOn(original, 'clone').mockReturnValue(cloneWithAbort);
+    const upstream = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(original).mockResolvedValueOnce(new Response(wire));
+    const report = Promise.withResolvers<unknown>();
+    const fetch = wrapFetch(upstream, adapter, origin, report.resolve);
+    expect(await fetch(request)).toBe(original);
+    page.abort();
+
+    await expect(report.promise).resolves.toMatchObject({ type: 'quota', account: '1', quota: {
+      window5h: { percentUsed: 0, resetAt: fiveHourReset },
+      weekly: { percentUsed: 14.2163, resetAt: weeklyReset },
+    } });
+    expect(await original.text()).toBe(wire);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    const [input, init] = upstream.mock.calls[1]!;
+    const retry = new Request(input, init);
+    expect(retry.url).toBe(request.url);
+    expect(retry.credentials).toBe('include');
+    expect(retry.signal.aborted).toBe(false);
+  });
+
   it.each([[queryPath, 'PARSE_FAILED'], [queryPath + 'V2', 'ENDPOINT_CHANGED']])(
     'routes a required failure for %s to the quota account', async (path, code) => {
       const report = Promise.withResolvers<unknown>();

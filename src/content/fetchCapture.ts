@@ -44,9 +44,27 @@ export function wrapFetch<Endpoint extends string>(
       try {
         // Clone before the page can lock the original body. Only this detached branch reads the clone.
         body = await response.clone().text();
-      } catch {
-        if (required) reportFailure('PARSE_FAILED', `${endpoint}: unable to read the response clone`, timestamp);
-        return;
+      } catch (cause) {
+        const method = args[1]?.method ?? (input instanceof Request ? input.method : 'GET');
+        if (endpoint !== 'executeQuery' || !quotaRequested || method.toUpperCase() !== 'GET' ||
+            !(cause instanceof DOMException) || cause.name !== 'AbortError') {
+          if (required) reportFailure('PARSE_FAILED', `${endpoint}: unable to read the response clone`, timestamp);
+          return;
+        }
+        try {
+          // A page abort can cancel the clone after the usage GET has already succeeded.
+          const retry = await Reflect.apply(originalFetch, this, [input, {
+            ...args[1], signal: AbortSignal.timeout(8_000), redirect: 'error',
+          }]);
+          if (!retry.ok) {
+            reportFailure('PARSE_FAILED', `${endpoint}: quota read retry returned HTTP ${retry.status}`, timestamp);
+            return;
+          }
+          body = await retry.text();
+        } catch {
+          reportFailure('PARSE_FAILED', `${endpoint}: unable to read quota after the response clone aborted`, timestamp);
+          return;
+        }
       }
       try {
         const { turns, quota } = adapter.parse(endpoint, body, timestamp, required);
