@@ -593,6 +593,28 @@ export const WIDGET_STYLES = /* css */ `
   gap: 8px;
 }
 
+.gtl-top-popover-slot {
+  flex-shrink: 0;
+  max-height: min(320px, calc(100% - 52px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--gtl-hairline) transparent;
+}
+
+.gtl-top-popover-slot::-webkit-scrollbar {
+  width: 4px;
+}
+
+.gtl-top-popover-slot::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.gtl-top-popover-slot::-webkit-scrollbar-thumb {
+  background: var(--gtl-hairline);
+  border-radius: 999px;
+}
+
 .gtl-scope-pill {
   position: relative;
   display: grid;

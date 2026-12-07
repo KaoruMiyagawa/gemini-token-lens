@@ -482,12 +482,36 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     };
   }, []);
 
+  const observedAt = snapshot.quota?.observedAt;
+
   useEffect(() => {
     if (!isOpen) return;
-    setNowTick(Date.now());
-    const id = window.setInterval(() => setNowTick(Date.now()), 30_000);
-    return () => window.clearInterval(id);
-  }, [isOpen]);
+    if (typeof observedAt !== 'number' || !Number.isFinite(observedAt)) {
+      setNowTick(Date.now());
+      return;
+    }
+
+    let timerId = 0;
+    const schedule = () => {
+      const now = Date.now();
+      setNowTick(now);
+      const ageMs = now - observedAt;
+      let delayMs: number;
+      if (ageMs < 0) {
+        delayMs = Math.min(60_000, -ageMs + 60_000 + 50);
+      } else if (ageMs < 60_000) {
+        delayMs = 60_000 - ageMs + 50;
+      } else if (ageMs < 3_600_000) {
+        delayMs = 60_000 - (ageMs % 60_000) + 50;
+      } else {
+        delayMs = Math.min(60_000, 3_600_000 - (ageMs % 3_600_000) + 50);
+      }
+      timerId = window.setTimeout(schedule, Math.max(50, delayMs));
+    };
+
+    schedule();
+    return () => window.clearTimeout(timerId);
+  }, [isOpen, observedAt]);
 
   const openBelow = dockPos.mode === 'floating' && dockPos.y < 380;
 
@@ -811,7 +835,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       ? lastTurnDelta.window5hDeltaPct
       : null;
   const hasQuotaDelta = weeklyDelta !== null || window5hDelta !== null;
-  const observedAt = snapshot.quota?.observedAt;
   const syncAgeText =
     typeof observedAt === 'number' && Number.isFinite(observedAt)
       ? formatSyncAge(observedAt, nowTick)
@@ -1055,6 +1078,93 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                   </div>
                 </div>
 
+                {/* Top Popover Slot (outside scrollable body so ⚙ / 上限 ▾ always appear in view) */}
+                {(!isQuotaOnlyMode && planOpen) || prefsOpen ? (
+                  <div className="gtl-top-popover-slot">
+                    {!isQuotaOnlyMode && planOpen ? (
+                      <PlanPopover
+                        currentLimit={effectiveLimit}
+                        currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
+                        onSelectPlan={handlePlanSelect}
+                        onClose={() => setPlanOpen(false)}
+                      />
+                    ) : null}
+
+                    {prefsOpen ? (
+                      <div className="gtl-prefs-drawer" role="region" aria-label="微件偏好设置">
+                        <div className="gtl-pref-row">
+                          <span>小猫自主漫步玩耍</span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={prefs.autoRoam}
+                            className="gtl-switch"
+                            onClick={() =>
+                              setPrefs((p) => ({ ...p, autoRoam: !p.autoRoam }))
+                            }
+                          />
+                        </div>
+
+                        <div className="gtl-slider-row">
+                          <div className="gtl-slider-head">
+                            <span>琥珀预警线</span>
+                            <span className="gtl-rate-val">{prefs.warnPct}%</span>
+                          </div>
+                          <input
+                            className="gtl-slider"
+                            type="range"
+                            min={50}
+                            max={85}
+                            step={5}
+                            value={prefs.warnPct}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              setPrefs((p) => ({
+                                ...p,
+                                warnPct: v,
+                                dangerPct: Math.max(p.dangerPct, v + 5),
+                              }));
+                            }}
+                          />
+                        </div>
+
+                        <div className="gtl-slider-row">
+                          <div className="gtl-slider-head">
+                            <span>警示红线</span>
+                            <span className="gtl-rate-val">{prefs.dangerPct}%</span>
+                          </div>
+                          <input
+                            className="gtl-slider"
+                            type="range"
+                            min={65}
+                            max={95}
+                            step={5}
+                            value={prefs.dangerPct}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              setPrefs((p) => ({
+                                ...p,
+                                dangerPct: v,
+                                warnPct: Math.min(p.warnPct, v - 5),
+                              }));
+                            }}
+                          />
+                        </div>
+
+                        {dockPos.mode === 'floating' ? (
+                          <button
+                            type="button"
+                            className="gtl-reset-pos-btn"
+                            onClick={() => setDockPos(DEFAULT_POS)}
+                          >
+                            让小猫跳回聊天栏
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 {/* Scrollable Body (keeps top bar pinned and prevents viewport clipping) */}
                 <div className="gtl-card-body">
                   {/* Threshold Alert Banner */}
@@ -1067,90 +1177,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                       <span>{alertMessage}</span>
                     </div>
                   ) : null}
-
-                {/* Plan Popover */}
-                {!isQuotaOnlyMode && planOpen ? (
-                  <PlanPopover
-                    currentLimit={effectiveLimit}
-                    currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
-                    onSelectPlan={handlePlanSelect}
-                    onClose={() => setPlanOpen(false)}
-                  />
-                ) : null}
-
-                {/* Preferences Drawer */}
-                {prefsOpen ? (
-                  <div className="gtl-prefs-drawer" role="region" aria-label="微件偏好设置">
-                    <div className="gtl-pref-row">
-                      <span>小猫自主漫步玩耍</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={prefs.autoRoam}
-                        className="gtl-switch"
-                        onClick={() =>
-                          setPrefs((p) => ({ ...p, autoRoam: !p.autoRoam }))
-                        }
-                      />
-                    </div>
-
-                    <div className="gtl-slider-row">
-                      <div className="gtl-slider-head">
-                        <span>琥珀预警线</span>
-                        <span className="gtl-rate-val">{prefs.warnPct}%</span>
-                      </div>
-                      <input
-                        className="gtl-slider"
-                        type="range"
-                        min={50}
-                        max={85}
-                        step={5}
-                        value={prefs.warnPct}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          setPrefs((p) => ({
-                            ...p,
-                            warnPct: v,
-                            dangerPct: Math.max(p.dangerPct, v + 5),
-                          }));
-                        }}
-                      />
-                    </div>
-
-                    <div className="gtl-slider-row">
-                      <div className="gtl-slider-head">
-                        <span>警示红线</span>
-                        <span className="gtl-rate-val">{prefs.dangerPct}%</span>
-                      </div>
-                      <input
-                        className="gtl-slider"
-                        type="range"
-                        min={65}
-                        max={95}
-                        step={5}
-                        value={prefs.dangerPct}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          setPrefs((p) => ({
-                            ...p,
-                            dangerPct: v,
-                            warnPct: Math.min(p.warnPct, v - 5),
-                          }));
-                        }}
-                      />
-                    </div>
-
-                    {dockPos.mode === 'floating' ? (
-                      <button
-                        type="button"
-                        className="gtl-reset-pos-btn"
-                        onClick={() => setDockPos(DEFAULT_POS)}
-                      >
-                        让小猫跳回聊天栏
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
 
                 {/* Centered Optical Hero (hidden in Quota-Only Mode) */}
                 {!isQuotaOnlyMode ? (
