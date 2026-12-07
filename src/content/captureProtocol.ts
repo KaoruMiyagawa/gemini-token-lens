@@ -10,6 +10,7 @@ export type CaptureFailure = {
 
 export type CaptureMessage = { channel: typeof CAPTURE_CHANNEL } & (
   | { type: 'usage'; turns: CapturedTurn[] }
-  | { type: 'quota'; account: string; observedAt: number; quota: CapturedQuota; error?: CaptureFailure }
+  | { type: 'quota'; account: string; observedAt: number; quota: CapturedQuota; error?: CaptureFailure; requestId?: string }
+  | { type: 'sessionComplete'; account: string }
   | ({ type: 'error' } & CaptureFailure)
 );

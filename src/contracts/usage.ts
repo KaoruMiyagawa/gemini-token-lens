@@ -13,6 +13,7 @@ export interface TurnTokenUsage {
   thinkingTokens: number;
   outputTokens: number;
   costUsd: number;
+  estimated?: boolean;
 }
 
 export interface ConversationMetrics {
@@ -23,12 +24,14 @@ export interface ConversationMetrics {
   totalOutputTokens: number;
   totalCostUsd: number;
   lastTurn: TurnTokenUsage;
+  estimated?: boolean;
 }
 
 export interface RollingBurnWindow {
   windowHours: 5 | 168;
   totalTokens: number;
   totalCostUsd: number;
+  estimated?: boolean;
   buckets: {
     startTimestamp: number;
     endTimestamp: number;
@@ -48,5 +51,7 @@ export interface WidgetSnapshot {
   quota?: {
     window5h?: { percentUsed: number; resetAt: number };
     weekly?: { percentUsed: number; resetAt: number };
+    observedAt?: number;
+    lastTurnDelta?: { weeklyDeltaPct: number; window5hDeltaPct?: number; observedAt: number } | null;
   } | null;
 }

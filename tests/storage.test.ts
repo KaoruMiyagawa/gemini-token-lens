@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { aggregateMonthToDate, aggregateRollingWindow, aggregateConversation, createUsageLog, currentQuota, quotaStorageKey } from '../src/core/storage';
 import type { UsageEvent } from '../src/core/storage';
+import { createWidgetStore } from '../src/core/widgetStore';
 
 const hour = 3_600_000;
 const now = new Date(2026, 11, 6, 12, 37).getTime();
@@ -52,6 +53,18 @@ describe('usage aggregation', () => {
     });
     expect(aggregateConversation([first], 'new')).toBeNull();
   });
+
+  it('marks aggregates only when they include an estimated turn', () => {
+    const source = event('estimate', now - 6 * hour);
+    const estimated = { ...source, turn: { ...source.turn, estimated: true } };
+    const legacy = event('legacy', now);
+    const events = [estimated, legacy, event('foreign', now, 'b')];
+
+    expect(aggregateConversation(events, 'a')).toMatchObject({ estimated: true, lastTurn: legacy.turn });
+    expect(aggregateConversation(events, 'b')).not.toHaveProperty('estimated');
+    expect(aggregateRollingWindow(events, 5, now)).not.toHaveProperty('estimated');
+    expect(aggregateRollingWindow(events, 168, now)).toMatchObject({ estimated: true, totalTokens: 45 });
+  });
 });
 
 describe('the storage event log', () => {
@@ -61,6 +74,40 @@ describe('the storage event log', () => {
     const second = event('second', now + 1);
     await Promise.all([log.append([first], { now }), log.append([event('first', now + 2), second], { now })]);
     expect((await log.read()).events).toEqual([first, second]);
+  });
+
+  it('replaces a persisted estimate once with official usage for the same conversation and turn', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const original = event('turn', now);
+    const estimated = { ...original, turn: { ...original.turn, inputTokens: 100, estimated: true } };
+    const otherConversation = event('turn', now, 'other');
+    await log.append([estimated, estimated, otherConversation], { now });
+    expect((await log.read()).events).toEqual([estimated, otherConversation]);
+
+    await Promise.all([
+      log.append([original], { now }),
+      log.append([estimated, { ...original, turn: { ...original.turn, inputTokens: 9 } }], { now }),
+    ]);
+    const { events } = await createUsageLog(area).read();
+    expect(events).toEqual([{ ...original, turn: { ...original.turn, estimated: false } }, otherConversation]);
+    expect(aggregateConversation(events, 'a')).toMatchObject({ totalInputTokens: 7 });
+    expect(aggregateConversation(events, 'a')).not.toHaveProperty('estimated');
+    expect(aggregateRollingWindow(events, 5, now)).toMatchObject({ totalTokens: 30 });
+  });
+
+  it('prefers official usage in the same batch while leaving existing legacy records intact', async () => {
+    const log = createUsageLog(memoryStorage());
+    const original = event('turn', now);
+    const legacy = event('legacy', now);
+    await log.append([legacy], { now });
+    await log.append([
+      { ...original, turn: { ...original.turn, inputTokens: 100, estimated: true } },
+      original,
+      { ...legacy, turn: { ...legacy.turn, inputTokens: 50, estimated: true } },
+    ], { now });
+
+    expect((await log.read()).events).toEqual([legacy, { ...original, turn: { ...original.turn, estimated: false } }]);
   });
 
   it('rejects a write failure and still allows the next turn to be saved', async () => {
@@ -148,8 +195,8 @@ describe('persistent account quota', () => {
     const weekly = { percentUsed: 45.5, resetAt: now + 168 * hour };
     await writer.saveQuota('1', now, { window5h, weekly }, now);
     const reloaded = createUsageLog(area);
-    expect(currentQuota(await reloaded.readQuota('1'), now)).toEqual({ window5h, weekly });
-    expect(currentQuota(await reloaded.readQuota('1'), now + hour)).toEqual({ weekly });
+    expect(currentQuota(await reloaded.readQuota('1'), now)).toEqual({ window5h, weekly, observedAt: now });
+    expect(currentQuota(await reloaded.readQuota('1'), now + hour)).toEqual({ weekly, observedAt: now });
     expect(currentQuota(await reloaded.readQuota('1'), now + 168 * hour)).toBeNull();
     expect(currentQuota(await reloaded.readQuota('0'), now)).toBeNull();
     expect(Object.keys(area.items)).toEqual([quotaStorageKey('1')]);
@@ -167,7 +214,8 @@ describe('persistent account quota', () => {
       log.saveQuota('2', now + 3, null, now + 3),
       log.saveQuota('2', now + 3, { window5h: { percentUsed: 55, resetAt: now } }, now + 3),
     ]);
-    expect(currentQuota(await log.readQuota('2'), now + 3)).toEqual({ window5h, weekly });
+    expect(currentQuota(await log.readQuota('2'), now + 3)).toEqual({ window5h, weekly, observedAt: now + 2 });
+    expect(currentQuota(await log.readQuota('2'), now + hour)).toEqual({ weekly, observedAt: now + 1 });
     await log.saveQuota('3', now, null, now);
     expect(Object.keys(area.items)).toEqual([quotaStorageKey('2')]);
   });
@@ -177,6 +225,77 @@ describe('persistent account quota', () => {
     const weekly = { percentUsed: 24, resetAt: now + 168 * hour };
     await expect(log.saveQuota('2', now + hour, { weekly }, now)).rejects.toThrow('Invalid Gemini quota observation time');
     await log.saveQuota('2', now, { weekly }, now);
-    expect(currentQuota(await log.readQuota('2'), now)).toEqual({ weekly });
+    expect(currentQuota(await log.readQuota('2'), now)).toEqual({ weekly, observedAt: now });
   });
+
+  it('rounds same-cycle increases and retains the last delta across unchanged, stale and partial readings', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const weekly = { percentUsed: 24, resetAt: now + 168 * hour };
+    const window5h = { percentUsed: 10, resetAt: now + hour };
+    await area.set({ [quotaStorageKey('2')]: { weekly: { ...weekly, observedAt: now }, window5h: { ...window5h, observedAt: now } } });
+
+    const nextWeekly = { percentUsed: 25.123456, resetAt: weekly.resetAt + 60_000 };
+    const next5h = { percentUsed: 10.345678, resetAt: window5h.resetAt - 60_000 };
+    await log.saveQuota('2', now + 10, { weekly: nextWeekly, window5h: next5h }, now + 10);
+    await log.saveQuota('2', now + 9, { weekly: { ...weekly, percentUsed: 99 } }, now + 10);
+    await log.saveQuota('2', now + 11, { weekly: nextWeekly }, now + 11);
+    await log.saveQuota('2', now + 12, { window5h: next5h }, now + 12);
+
+    const reloaded = createUsageLog(area);
+    const entry = await reloaded.readQuota('2');
+    expect(currentQuota(entry, now + 12)).toEqual({
+      weekly: nextWeekly, window5h: next5h, observedAt: now + 12,
+      lastTurnDelta: { weeklyDeltaPct: 1.1235, window5hDeltaPct: 0.3457, observedAt: now + 10 },
+    });
+    expect(currentQuota(entry, next5h.resetAt)).toEqual({
+      weekly: nextWeekly, observedAt: now + 11,
+      lastTurnDelta: { weeklyDeltaPct: 1.1235, observedAt: now + 10 },
+    });
+  });
+
+  it.each([
+    { percentUsed: 23, resetShift: 0 },
+    { percentUsed: 35, resetShift: 60_001 },
+  ])('clears a prior weekly delta after a decrease or reset change ($resetShift ms)', async ({ percentUsed, resetShift }) => {
+    const log = createUsageLog(memoryStorage());
+    const weekly = { percentUsed: 24, resetAt: now + 168 * hour };
+    await log.saveQuota('2', now, { weekly }, now);
+    await log.saveQuota('2', now + 1, { weekly: { ...weekly, percentUsed: 30 } }, now + 1);
+    expect(currentQuota(await log.readQuota('2'), now + 1)?.lastTurnDelta).toEqual({ weeklyDeltaPct: 6, observedAt: now + 1 });
+
+    const changed = { percentUsed, resetAt: weekly.resetAt + resetShift };
+    await log.saveQuota('2', now + 2, { weekly: changed }, now + 2);
+    const quota = currentQuota(await log.readQuota('2'), now + 2);
+    expect(quota?.weekly).toEqual(changed);
+    expect(quota?.lastTurnDelta).toBeNull();
+  });
+
+  it.each([
+    { percentUsed: 8, resetShift: 0 },
+    { percentUsed: 12, resetShift: 60_001 },
+  ])('excludes the 5h delta after a decrease or reset change ($resetShift ms)', async ({ percentUsed, resetShift }) => {
+    const log = createUsageLog(memoryStorage());
+    const weekly = { percentUsed: 24, resetAt: now + 168 * hour };
+    const window5h = { percentUsed: 10, resetAt: now + hour };
+    await log.saveQuota('2', now, { weekly, window5h }, now);
+    await log.saveQuota('2', now + 1, {
+      weekly: { ...weekly, percentUsed: 30 }, window5h: { percentUsed, resetAt: window5h.resetAt + resetShift },
+    }, now + 1);
+
+    expect(currentQuota(await log.readQuota('2'), now + 1)?.lastTurnDelta).toEqual({ weeklyDeltaPct: 6, observedAt: now + 1 });
+  });
+});
+
+it('exposes quota refresh on widget stores created with a refresh action', async () => {
+  const initial = {
+    platform: 'gemini', subscriptionMonthlyUsd: null, status: { state: 'idle' }, conversation: null,
+    rolling5h: aggregateRollingWindow([], 5, now), rolling7d: aggregateRollingWindow([], 168, now), monthToDateCostUsd: 0,
+  } as const;
+  const { store, publish } = createWidgetStore(initial, async () => {}, async () => {
+    publish({ ...initial, quota: { observedAt: now, weekly: { percentUsed: 1, resetAt: now + hour } } });
+  });
+
+  await store.refreshQuota?.();
+  expect(store.getSnapshot().quota).toMatchObject({ observedAt: now });
 });

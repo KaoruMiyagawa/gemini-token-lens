@@ -65,3 +65,10 @@ location.reload();
 在 Console 中启用 Verbose 日志，筛选 `RPC response structure`。每个匹配的 `StreamGenerate`、`qpEbW` 或 `executeQuery` 额度响应最多产生一条 `console.debug` 摘要。`StreamGenerate` 的标量只显示类型。`qpEbW` 额外保留已知槽位中有效的窗口枚举、使用百分比及重置时间的秒和纳秒数值，字符串只显示类型。`executeQuery` 只显示额度池数组长度，以及 `poolType`、`percentageUsed`、`windowRefreshesAt` 的类型。范围和采样数量均有限，复用正常采集已解码的响应。解析错误仍走常规状态通道。
 
 关闭时执行 `localStorage.removeItem('gemini-token-lens:debug')`。已开启页面会立即停止输出，刷新后也会停用探测器。默认关闭的页面只在启动时检查一次开关。
+
+## 2026-12-07 · V1.1 后端
+
+- Gemini 聊天页可调用 `store.refreshQuota()`。隔离世界向同源 MAIN 世界发送专用刷新消息，MAIN 使用原始 `fetch` 发出只读同源 GET，超时 8 秒并拒绝重定向。请求使用真机验证的公开查询签名和完整查询变量，包含 `includeUsageLimits`、`g1Request` 和 `workspaceRequest`。无需先打开用量页，也无需缓存会话参数或请求头。官方请求或解析失败时，界面状态保留具体错误，已缓存的有效额度照常显示到重置时间。
+- `processSession` 的成功 POST 完成用于提示检查。回复正文的 `aria-busy` 和输入区的停止按钮确认流式生成是否已结束。等回复稳定后，约在结束 2.5 秒时刷新官方额度。后台按账号在各标签页间协调请求，同一账号只允许一个进行中的请求，自动刷新最短间隔 15 秒，手动刷新冷却 6 秒。
+- `quota.observedAt` 是最近一次仍有效的官方读数时间。`quota.lastTurnDelta` 以百分点记录前后两次可比较的官方观测，周窗口必须递增且重置时间相差不超过 60 秒。有可比较且未下降的 5 小时读数时，同时记录其差值。周读数持平时保留上一笔正增量，跨周期或下降时清空。多标签页或其他设备在两个观测之间产生的消耗也会反映在差值中。
+- 已观察到生成结束且缺少官方 Token 的回合使用 `estimated: true`。估算器按字符类别和符号密度估计当前已加载的可见历史提问及回复、本轮提问、回复和可见思考摘要。等效费用使用 Gemini 2.5 Flash 标准文本费率。仅保存计数、模型标签、时间、稳定会话与回合 ID 和估算标记。刷新或切换会话不会按当前时间重新记入历史回合。官方计数与估算共享同一 `r_…` 回合键，迟到的官方记录覆盖估算。含估算记录的会话和滚动窗口也带 `estimated: true`，所有新增字段均可选。

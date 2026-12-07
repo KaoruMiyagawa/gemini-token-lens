@@ -166,16 +166,21 @@ function readUnclassifiedPayload(value: unknown): unknown {
 
 function parseGraphqlQuota(body: string, timestamp: number, required: boolean, debug?: GeminiRpcDebug): CaptureResult {
   let confirmed = required;
+  let sawLimits = false;
+  let sawErrors = false;
   const quota: NonNullable<CapturedQuota> = {};
   try {
     const payload = parseJson(body.trimStart().replace(xssiPrefix, ''), 'GraphQL response');
     if (!Array.isArray(payload) && !isRecord(payload)) throw new Error('GraphQL response must be an object or array');
 
     for (const entry of Array.isArray(payload) ? payload : [payload]) {
-      if (!isRecord(entry) || !isRecord(entry.data) || !isRecord(entry.data.viewer)) continue;
+      if (!isRecord(entry)) continue;
+      if (Array.isArray(entry.errors) && entry.errors.length > 0) sawErrors = true;
+      if (!isRecord(entry.data) || !isRecord(entry.data.viewer)) continue;
       const viewer = entry.data.viewer;
       if (!Object.hasOwn(viewer, 'if_can_see_usage_limits')) continue;
       confirmed = true;
+      sawLimits = true;
       const limits = viewer.if_can_see_usage_limits;
       if (limits == null) continue;
       const info = isRecord(limits) && isRecord(limits.rpcs) ? limits.rpcs.getUsageInfo : undefined;
@@ -202,6 +207,7 @@ function parseGraphqlQuota(body: string, timestamp: number, required: boolean, d
         quota[window] = { percentUsed: Number((ratio * 100).toFixed(4)), resetAt };
       }
     }
+    if (required && sawErrors && !sawLimits) throw new Error('GraphQL usage query returned errors without usage limits');
     if (!confirmed) return { turns: [] };
     return { turns: [], quota: quota.window5h || quota.weekly ? quota : null };
   } catch (cause) {

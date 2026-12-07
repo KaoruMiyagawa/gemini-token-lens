@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GeminiAdapter } from '../src/adapters/GeminiAdapter';
 import { wrapFetch } from '../src/content/fetchCapture';
 import { CAPTURE_CHANNEL, captureMessageSchema } from '../src/content/captureMessage';
+import { QUOTA_REFRESH_CHANNEL, createQuotaRefreshGate, handleQuotaRefresh } from '../src/content/quotaRefresh';
+import { watchProcessSession } from '../src/content/sessionCapture';
 
 const origin = 'https://gemini.google.com';
 const endpoint = `${origin}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate`;
@@ -145,6 +147,21 @@ describe('GraphQL quota fetch capture', () => {
     expect(retry.signal.aborted).toBe(false);
   });
 
+  it.each([
+    [queryPath + queryFlag, 'POST', new DOMException('closed', 'AbortError'), 'quota'],
+    [queryPath + queryFlag, 'GET', new TypeError('body locked'), 'quota'],
+    [endpoint, 'GET', new DOMException('closed', 'AbortError'), 'error'],
+  ])('never retries unrelated clone failures on %s %s', async (url, method, cause, type) => {
+    const original = new Response('page response');
+    vi.spyOn(original, 'clone').mockImplementation(() => { throw cause; });
+    const upstream = vi.fn<typeof globalThis.fetch>().mockResolvedValue(original);
+    const report = Promise.withResolvers<unknown>();
+    const fetch = wrapFetch(upstream, adapter, origin, report.resolve);
+    expect(await fetch(url, { method })).toBe(original);
+    await expect(report.promise).resolves.toMatchObject({ type });
+    expect(upstream).toHaveBeenCalledOnce();
+  });
+
   it.each([[queryPath, 'PARSE_FAILED'], [queryPath + 'V2', 'ENDPOINT_CHANGED']])(
     'routes a required failure for %s to the quota account', async (path, code) => {
       const report = Promise.withResolvers<unknown>();
@@ -165,6 +182,94 @@ describe('GraphQL quota fetch capture', () => {
     await vi.waitFor(() => expect(parse).toHaveBeenCalledOnce());
     expect(report).not.toHaveBeenCalled();
   });
+});
+
+describe('active quota refresh', () => {
+  const source = {} as Window;
+  const page = new URL(`${origin}/u/1/app/abc`);
+  const requestId = '2370eeaf-09f4-4da9-a5d6-346806353931';
+  const command = { channel: QUOTA_REFRESH_CHANNEL, type: 'refresh', requestId, account: '1' };
+
+  it('accepts only its same-window, same-origin channel on the current account', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const report = vi.fn();
+    const event = { origin, source, data: command };
+    for (const invalid of [{ ...event, origin: 'https://example.com' }, { ...event, source: null },
+      { ...event, data: { ...command, channel: CAPTURE_CHANNEL } }, { ...event, data: { ...command, account: '2' } },
+      { ...event, data: { ...command, url: 'https://example.com' } }]) {
+      await handleQuotaRefresh(invalid, source, page, fetch, adapter, report);
+    }
+    await handleQuotaRefresh(event, source, new URL(`${origin}/u/1/usage`), fetch, adapter, report);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('fetches the verified same-site persisted query and reports the result through the quota channel', async () => {
+    const resetAt = Date.now() + 3_600_000;
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(queryBody([
+      { poolType: 'GXU_WEEKLY', percentageUsed: 0.148675, gxu: { windowRefreshesAt: new Date(resetAt).toISOString() } },
+    ])));
+    const report = vi.fn();
+    await handleQuotaRefresh({ origin, source, data: command }, source, page, fetch, adapter, report);
+    expect(fetch).toHaveBeenCalledOnce();
+    const [input, init] = fetch.mock.calls[0]!;
+    const url = new URL(input.toString());
+    expect(url.origin + url.pathname).toBe(`${origin}/u/1${queryPath}`);
+    expect([...url.searchParams.keys()].sort()).toEqual(['query_signature', 'variables']);
+    expect(JSON.parse(url.searchParams.get('variables') ?? '')).toMatchObject({ includeUsageLimits: true,
+      g1Request: { entrypoints: expect.any(Array) }, workspaceRequest: { recommendationsForSurfaceRequests: expect.any(Array) } });
+    expect(init).toMatchObject({ credentials: 'same-origin', redirect: 'error', signal: expect.any(AbortSignal) });
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ type: 'quota', requestId, account: '1',
+      quota: { weekly: { percentUsed: 14.8675, resetAt } } }));
+    expect(captureMessageSchema.safeParse(report.mock.calls[0]?.[0]).success).toBe(true);
+  });
+
+  it('reports a body with GraphQL errors and absent limits as a scoped failure', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response('[{"data":null,"errors":[{"message":"private"}]}]'));
+    const report = vi.fn();
+    await handleQuotaRefresh({ origin, source, data: command }, source, page, fetch, adapter, report);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'quota', requestId, account: '1', quota: null, error: { code: 'PARSE_FAILED', message: expect.any(String) },
+    }));
+    expect(JSON.stringify(report.mock.calls)).not.toContain('private');
+  });
+
+  it('separates accounts and enforces shared cooldown and the in-flight grant', () => {
+    const gate = createQuotaRefreshGate();
+    expect(gate.claim('1', 'automatic', 'a', 100_000)).toBe(true);
+    expect(gate.claim('2', 'manual', 'b', 100_000)).toBe(true);
+    expect(gate.claim('1', 'manual', 'c', 106_000)).toBe(false);
+    gate.release('1', 'c');
+    expect(gate.claim('1', 'manual', 'c', 106_000)).toBe(false);
+    gate.release('1', 'a');
+    expect(gate.claim('1', 'manual', 'c', 105_999)).toBe(false);
+    expect(gate.claim('1', 'manual', 'c', 106_000)).toBe(true);
+    gate.release('1', 'c');
+    expect(gate.claim('1', 'automatic', 'd', 120_999)).toBe(false);
+    expect(gate.claim('1', 'automatic', 'd', 121_000)).toBe(true);
+    expect(gate.claim('2', 'manual', 'e', 121_000)).toBe(true);
+  });
+});
+
+it('signals only first-party processSession POST completion without inspecting the body', () => {
+  class PageRequest extends EventTarget {
+    status = 200;
+    open() {}
+    send() { this.dispatchEvent(new Event('loadend')); }
+    get responseText(): string { throw new Error('private response body'); }
+  }
+  const report = vi.fn();
+  watchProcessSession(PageRequest.prototype as unknown as XMLHttpRequest, () => `${origin}/u/1/app`, report);
+  const xhr = new PageRequest() as unknown as XMLHttpRequest;
+  const session = 'https://geminiweb-pa.clients6.google.com/v1/processSession?authuser=1';
+  xhr.open('GET', session);
+  xhr.send();
+  xhr.open('POST', 'https://example.com/v1/processSession');
+  xhr.send();
+  expect(report).not.toHaveBeenCalled();
+  xhr.open('POST', session);
+  xhr.send('private prompt');
+  expect(report).toHaveBeenCalledExactlyOnceWith({ channel: CAPTURE_CHANNEL, type: 'sessionComplete', account: '1' });
 });
 
 describe('RPC debug diagnostics', () => {
@@ -188,7 +293,9 @@ describe('RPC debug diagnostics', () => {
     let response: Response;
     let report: ReturnType<typeof Promise.withResolvers<unknown>>;
     const page = { fetch: async (_url: string) => response, localStorage: { getItem }, location: { href: `${origin}/app` },
+      addEventListener: vi.fn(),
       postMessage: (message: unknown) => report.resolve(message) };
+    vi.stubGlobal('XMLHttpRequest', class {});
     vi.stubGlobal('window', page);
     vi.stubGlobal('document', { baseURI: origin });
     vi.resetModules();

@@ -1,6 +1,6 @@
 import { z } from 'zod/mini';
 import type { CapturedQuota } from '../adapters/SiteAdapter';
-import type { ConversationMetrics, RollingBurnWindow, TurnTokenUsage } from '../contracts/usage';
+import type { ConversationMetrics, RollingBurnWindow, TurnTokenUsage, WidgetSnapshot } from '../contracts/usage';
 
 export interface UsageEvent {
   conversationId: string;
@@ -23,6 +23,7 @@ const logPrefix = 'gemini-token-lens:v1:turn:';
 const feeKey = 'gemini-token-lens:v1:subscriptionMonthlyUsd';
 const quotaPrefix = 'gemini-token-lens:v1:quota:';
 const hourMs = 3_600_000;
+const resetToleranceMs = 60_000;
 const quotaWindows = ['window5h', 'weekly'] as const;
 
 const count = z.int().check(z.nonnegative());
@@ -37,6 +38,7 @@ const eventSchema = z.strictObject({
     thinkingTokens: count,
     outputTokens: count,
     costUsd: z.number().check(z.nonnegative()),
+    estimated: z.optional(z.boolean()),
   }),
 });
 
@@ -51,30 +53,89 @@ export const quotaSchema = z.strictObject({
   weekly: z.optional(quotaWindow),
 }).check(z.refine(value => value.window5h !== undefined || value.weekly !== undefined));
 
-const cachedWindow = z.strictObject({
-  ...quotaWindowFields,
-  observedAt: count.check(z.lte(8_640_000_000_000_000)),
+const observedAtSchema = count.check(z.lte(8_640_000_000_000_000));
+const cachedWindow = z.strictObject({ ...quotaWindowFields, observedAt: observedAtSchema });
+const quotaDelta = z.strictObject({
+  weeklyDeltaPct: z.number().check(z.gt(0), z.lte(100)),
+  window5hDeltaPct: z.optional(quotaWindowFields.percentUsed),
+  observedAt: observedAtSchema,
 });
-const cachedQuota = z.strictObject({ window5h: z.optional(cachedWindow), weekly: z.optional(cachedWindow) });
+const cachedQuota = z.strictObject({
+  window5h: z.optional(cachedWindow),
+  weekly: z.optional(cachedWindow),
+  lastTurnDelta: z.optional(z.nullable(quotaDelta)),
+});
 export type QuotaCacheEntry = z.infer<typeof cachedQuota>;
+type CachedWindow = z.infer<typeof cachedWindow>;
+type PublicQuota = NonNullable<WidgetSnapshot['quota']>;
 
 export function quotaStorageKey(account: string): string {
   if (!/^\d{1,10}$/.test(account)) throw new Error('Invalid Gemini quota account slot');
   return `${quotaPrefix}${account}`;
 }
 
-export function currentQuota(entry: QuotaCacheEntry | undefined, now: number): CapturedQuota {
-  const quota: NonNullable<CapturedQuota> = {};
+export function currentQuota(entry: QuotaCacheEntry | undefined, now: number): PublicQuota | null {
+  const quota: PublicQuota = {};
   for (const key of quotaWindows) {
     const window = entry?.[key];
-    if (window && window.resetAt > now) quota[key] = { percentUsed: window.percentUsed, resetAt: window.resetAt };
+    if (!window || window.resetAt <= now) continue;
+    quota[key] = { percentUsed: window.percentUsed, resetAt: window.resetAt };
+    quota.observedAt = Math.max(quota.observedAt ?? 0, window.observedAt);
   }
-  return quota.window5h || quota.weekly ? quota : null;
+  if (quota.weekly && entry?.lastTurnDelta !== undefined) {
+    const delta = entry.lastTurnDelta;
+    quota.lastTurnDelta = delta && (quota.window5h ? delta : weeklyOnlyDelta(delta));
+  }
+  return quota.observedAt === undefined ? null : quota;
+}
+
+function weeklyOnlyDelta(delta: z.infer<typeof quotaDelta>): z.infer<typeof quotaDelta> {
+  return { weeklyDeltaPct: delta.weeklyDeltaPct, observedAt: delta.observedAt };
+}
+
+function isSameQuotaCycle(previous: CachedWindow, next: CachedWindow, now: number): boolean {
+  return previous.resetAt > now && Math.abs(next.resetAt - previous.resetAt) <= resetToleranceMs;
+}
+
+function quotaIncrease(previous: CachedWindow, next: CachedWindow): number {
+  return Number((next.percentUsed - previous.percentUsed).toFixed(4));
+}
+
+function updateQuotaDelta(previous: QuotaCacheEntry, next: QuotaCacheEntry, observedAt: number, now: number) {
+  const oldWeekly = previous.weekly;
+  const weekly = next.weekly;
+  const old5h = previous.window5h;
+  const window5h = next.window5h;
+  const updated5h = window5h && window5h !== old5h;
+
+  if (oldWeekly && weekly && weekly !== oldWeekly) {
+    if (!isSameQuotaCycle(oldWeekly, weekly, now) || weekly.percentUsed < oldWeekly.percentUsed) {
+      if (next.lastTurnDelta) next.lastTurnDelta = null;
+      return;
+    }
+    const weeklyDeltaPct = quotaIncrease(oldWeekly, weekly);
+    if (weeklyDeltaPct > 0) {
+      next.lastTurnDelta = { weeklyDeltaPct, observedAt };
+      if (updated5h && old5h && isSameQuotaCycle(old5h, window5h, now) && window5h.percentUsed >= old5h.percentUsed) {
+        next.lastTurnDelta.window5hDeltaPct = quotaIncrease(old5h, window5h);
+      }
+      return;
+    }
+  }
+
+  if (next.lastTurnDelta?.window5hDeltaPct !== undefined && updated5h && old5h &&
+      (!isSameQuotaCycle(old5h, window5h, now) || window5h.percentUsed < old5h.percentUsed)) {
+    next.lastTurnDelta = weeklyOnlyDelta(next.lastTurnDelta);
+  }
 }
 
 function localMonthStart(now: number): number {
   const date = new Date(now);
   return new Date(date.getFullYear(), date.getMonth(), 1).getTime();
+}
+
+function officialReplacement(event: UsageEvent): UsageEvent {
+  return { ...event, turn: { ...event.turn, estimated: false } };
 }
 
 export function validateSubscriptionFee(value: unknown): number | null {
@@ -124,31 +185,37 @@ export function createUsageLog(area: StorageArea) {
       if (quota === null) return Promise.resolve();
       return enqueue(async () => {
         const cutoff = now ?? Date.now();
-        if (!Number.isSafeInteger(observedAt) || observedAt < 0 || observedAt > cutoff + 60_000) {
+        if (!observedAtSchema.safeParse(observedAt).success || observedAt > cutoff + resetToleranceMs) {
           throw new Error('Invalid Gemini quota observation time');
         }
         const key = quotaStorageKey(account);
         const previous = await readQuota(account);
-        const next = { ...previous };
+        const next: QuotaCacheEntry = { ...previous };
         let changed = false;
+        const effectiveNow = Math.max(cutoff, observedAt);
         for (const window of quotaWindows) {
           const reading = quota[window];
           const stored = previous[window];
-          if (!reading || reading.resetAt <= Math.max(cutoff, observedAt)) continue;
-          if (stored && stored.resetAt > cutoff && observedAt <= stored.observedAt) continue;
+          if (!reading || reading.resetAt <= effectiveNow) continue;
+          if (stored && observedAt <= stored.observedAt) continue;
           const parsed = cachedWindow.safeParse({ ...reading, observedAt });
           if (!parsed.success) throw new Error(`Invalid Gemini quota record for ${window}`);
           next[window] = parsed.data;
           changed = true;
         }
-        if (changed) await area.set({ [key]: next });
+        if (changed) {
+          updateQuotaDelta(previous, next, observedAt, effectiveNow);
+          await area.set({ [key]: next });
+        }
       });
     },
     append(events: readonly UsageEvent[], options: AppendOptions = {}): Promise<void> {
       const entries = new Map<string, UsageEvent>();
       for (const event of events) {
         const key = `${logPrefix}${event.conversationId}:${event.turn.turnId}`;
-        if (!entries.has(key)) entries.set(key, event);
+        const previous = entries.get(key);
+        if (!previous) entries.set(key, event);
+        else if (previous.turn.estimated && !event.turn.estimated) entries.set(key, officialReplacement(event));
       }
       return enqueue(async () => {
         if (entries.size === 0) return;
@@ -156,10 +223,13 @@ export function createUsageLog(area: StorageArea) {
         const cutoff = Math.min(localMonthStart(now), now - 168 * hourMs);
         const existing = await area.get(null);
         const expiredEntries: [key: string, conversationId: string][] = [];
+        const estimatedKeys = new Set<string>();
         for (const [key, value] of Object.entries(existing)) {
           if (!key.startsWith(logPrefix)) continue;
           const parsed = eventSchema.safeParse(value);
-          if (parsed.success && parsed.data.turn.timestamp < cutoff) expiredEntries.push([key, parsed.data.conversationId]);
+          if (!parsed.success) continue;
+          if (parsed.data.turn.estimated) estimatedKeys.add(key);
+          if (parsed.data.turn.timestamp < cutoff) expiredEntries.push([key, parsed.data.conversationId]);
         }
 
         let active: ReadonlySet<string> | undefined;
@@ -183,8 +253,12 @@ export function createUsageLog(area: StorageArea) {
           }
         }
 
-        const newEvents = Object.fromEntries([...entries].filter(([key, event]) =>
-          !Object.hasOwn(existing, key) && (cleanupError || event.turn.timestamp >= cutoff || active?.has(event.conversationId))));
+        const newEvents: Record<string, UsageEvent> = {};
+        for (const [key, event] of entries) {
+          if (!cleanupError && event.turn.timestamp < cutoff && !active?.has(event.conversationId)) continue;
+          if (!Object.hasOwn(existing, key)) newEvents[key] = event;
+          else if (estimatedKeys.has(key) && !event.turn.estimated) newEvents[key] = officialReplacement(event);
+        }
         if (Object.keys(newEvents).length > 0) await area.set(newEvents);
         if (cleanupError) throw cleanupError;
       });
@@ -208,6 +282,7 @@ export function aggregateRollingWindow(events: readonly UsageEvent[], windowHour
 
   let totalTokens = 0;
   let totalCostUsd = 0;
+  let estimated = false;
   for (const { turn } of events) {
     if (turn.timestamp < start || turn.timestamp > now) continue;
     const index = Math.min(Math.floor((turn.timestamp - start) / width), buckets.length - 1);
@@ -217,8 +292,9 @@ export function aggregateRollingWindow(events: readonly UsageEvent[], windowHour
     bucket.totalCostUsd += turn.costUsd;
     totalTokens += tokens;
     totalCostUsd += turn.costUsd;
+    estimated ||= turn.estimated === true;
   }
-  return { windowHours, totalTokens, totalCostUsd, buckets };
+  return { windowHours, totalTokens, totalCostUsd, buckets, ...(estimated && { estimated }) };
 }
 
 export function aggregateMonthToDate(events: readonly UsageEvent[], now: number): number {
@@ -233,6 +309,7 @@ export function aggregateConversation(events: readonly UsageEvent[], conversatio
   let totalThinkingTokens = 0;
   let totalOutputTokens = 0;
   let totalCostUsd = 0;
+  let estimated = false;
   for (const event of events) {
     if (event.conversationId !== conversationId) continue;
     const { turn } = event;
@@ -242,10 +319,11 @@ export function aggregateConversation(events: readonly UsageEvent[], conversatio
     totalThinkingTokens += turn.thinkingTokens;
     totalOutputTokens += turn.outputTokens;
     totalCostUsd += turn.costUsd;
+    estimated ||= turn.estimated === true;
   }
   if (!latest) return null;
   return {
     conversationId, contextLimit: latest.contextLimit, lastTurn: latest.turn,
-    totalInputTokens, totalThinkingTokens, totalOutputTokens, totalCostUsd,
+    totalInputTokens, totalThinkingTokens, totalOutputTokens, totalCostUsd, ...(estimated && { estimated }),
   };
 }
