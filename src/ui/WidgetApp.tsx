@@ -193,6 +193,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     'idle' | 'loading' | 'done' | 'cooldown'
   >('idle');
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [cardMaxHeight, setCardMaxHeight] = useState<number | null>(null);
 
   const hoverTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -488,6 +489,29 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     return () => window.clearInterval(id);
   }, [isOpen]);
 
+  const openBelow = dockPos.mode === 'floating' && dockPos.y < 380;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const measure = () => {
+      const anchorEl = anchorRef.current;
+      if (!anchorEl) return;
+      const rect = anchorEl.getBoundingClientRect();
+      // Account for 11px popover gap + 16px viewport breathing margin so card top stays >= 16px
+      const available = openBelow
+        ? window.innerHeight - rect.bottom - 27
+        : rect.top - 27;
+      setCardMaxHeight(Math.max(220, Math.floor(available)));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    window.addEventListener('scroll', measure, true);
+    return () => {
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('scroll', measure, true);
+    };
+  }, [isOpen, openBelow, detailOpen, planOpen, prefsOpen, dockPos, isQuotaOnlyMode]);
+
   const supportsRefresh = canRefreshQuota(store);
 
   const handleRefreshQuota = () => {
@@ -755,7 +779,6 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
 
   // Smart popover placement so the Liquid Glass card never clips off-screen
   const rootWidth = rootRef.current?.getBoundingClientRect().width ?? 600;
-  const openBelow = dockPos.mode === 'floating' && dockPos.y < 380;
   const alignLeft =
     dockPos.mode === 'floating'
       ? dockPos.x < 280
@@ -874,6 +897,11 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
             className="gtl-card"
             role="dialog"
             aria-label="Gemini Token Lens"
+            style={
+              cardMaxHeight !== null
+                ? ({ '--gtl-card-max-h': `${cardMaxHeight}px` } as React.CSSProperties)
+                : undefined
+            }
             onMouseMove={handleCardMouseMove}
           >
             {snapshot.status.state === 'error' ? (
@@ -1027,16 +1055,18 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                   </div>
                 </div>
 
-                {/* Threshold Alert Banner */}
-                {alertMessage ? (
-                  <div
-                    className="gtl-alert-strip"
-                    data-severity={overallSeverity}
-                    role="status"
-                  >
-                    <span>{alertMessage}</span>
-                  </div>
-                ) : null}
+                {/* Scrollable Body (keeps top bar pinned and prevents viewport clipping) */}
+                <div className="gtl-card-body">
+                  {/* Threshold Alert Banner */}
+                  {alertMessage ? (
+                    <div
+                      className="gtl-alert-strip"
+                      data-severity={overallSeverity}
+                      role="status"
+                    >
+                      <span>{alertMessage}</span>
+                    </div>
+                  ) : null}
 
                 {/* Plan Popover */}
                 {!isQuotaOnlyMode && planOpen ? (
@@ -1391,6 +1421,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                     </button>
                   </>
                 )}
+                </div>
               </>
             )}
           </div>

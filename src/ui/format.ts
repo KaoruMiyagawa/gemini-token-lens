@@ -49,9 +49,9 @@ export function formatResetCountdown(resetAt: number, now = Date.now()): string 
 }
 
 export function formatSyncAge(observedAt: number, now = Date.now()): string {
-  const diffSec = Math.max(0, Math.floor((now - observedAt) / 1000));
-  if (!Number.isFinite(diffSec) || diffSec < 45) return '刚刚同步';
-  const diffMin = Math.floor(diffSec / 60);
+  const diffMs = now - observedAt;
+  if (!Number.isFinite(diffMs) || diffMs < 60_000) return '刚刚同步';
+  const diffMin = Math.floor(diffMs / 60_000);
   if (diffMin < 60) return `${diffMin}分钟前`;
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}小时前`;

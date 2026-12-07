@@ -493,12 +493,54 @@ export const WIDGET_STYLES = /* css */ `
   box-shadow: var(--gtl-shadow-card);
   backdrop-filter: var(--gtl-backdrop-filter);
   -webkit-backdrop-filter: var(--gtl-backdrop-filter);
-  padding: 16px 18px 14px;
+  padding: 15px 18px 14px;
+  max-height: min(var(--gtl-card-max-h, 78vh), calc(100dvh - 24px));
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 12px;
   isolation: isolate;
   overflow: hidden;
+}
+
+.gtl-card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--gtl-hairline) transparent;
+  margin-right: -6px;
+  padding-right: 6px;
+}
+
+.gtl-card-body::-webkit-scrollbar {
+  width: 4px;
+}
+
+.gtl-card-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.gtl-card-body::-webkit-scrollbar-thumb {
+  background: var(--gtl-hairline);
+  border-radius: 999px;
+}
+
+.gtl-card-body::-webkit-scrollbar-thumb:hover {
+  background: var(--gtl-ink-muted);
+}
+
+@media (max-height: 760px) {
+  .gtl-card {
+    padding: 13px 16px 12px;
+    gap: 10px;
+  }
+  .gtl-card-body {
+    gap: 10px;
+  }
 }
 
 /* Thick Curved Specular Fresnel Rim (1.5px glass bevel) */
@@ -544,6 +586,7 @@ export const WIDGET_STYLES = /* css */ `
 
 /* Top Bar: Sliding Liquid Glass Scope Pill (本轮 / 今日 / 本月) */
 .gtl-top-bar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
