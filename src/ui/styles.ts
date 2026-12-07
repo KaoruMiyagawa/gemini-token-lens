@@ -719,6 +719,35 @@ export const WIDGET_STYLES = /* css */ `
 }
 
 /* ==========================================================================
+   Quota-Only Mode Header & Footnote
+   ========================================================================== */
+.gtl-quota-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--gtl-ink-secondary);
+  letter-spacing: 0.01em;
+}
+
+.gtl-arcs-grid[data-hero="true"] {
+  padding: 4px 0 2px;
+}
+
+.gtl-arcs-grid[data-hero="true"] .gtl-arc-card {
+  padding: 14px 10px 12px;
+}
+
+.gtl-quota-footnote {
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--gtl-ink-muted);
+  text-align: center;
+  padding: 0 4px;
+}
+
+/* ==========================================================================
    Side-by-Side Clear Glass Lens Arc Gauges (5h & Weekly)
    ========================================================================== */
 .gtl-arcs-grid {

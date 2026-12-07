@@ -174,7 +174,7 @@ export function ArcGauge({
       </div>
 
       <div className="gtl-arc-foot">
-        {hovered ? (
+        {hovered && rolling.totalTokens > 0 ? (
           <span className="gtl-arc-burn">
             {formatTokens(rolling.totalTokens)} · {formatUsd(rolling.totalCostUsd)}
           </span>

@@ -116,7 +116,7 @@ function createPreviewStore(initial: WidgetSnapshot) {
 function DevPreviewApp() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [statusMode, setStatusMode] = useState<
-    'live' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED'
+    'live' | 'quota_only' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED'
   >('live');
   const [hasQuota, setHasQuota] = useState(true);
   const [autoStream, setAutoStream] = useState(false);
@@ -149,12 +149,27 @@ function DevPreviewApp() {
   }, [theme]);
 
   const applyStatus = (
-    mode: 'live' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED',
+    mode: 'live' | 'quota_only' | 'idle' | 'ENDPOINT_CHANGED' | 'PARSE_FAILED',
   ) => {
     setStatusMode(mode);
     const ctrl = storeRef.current;
     if (!ctrl) return;
     const prev = ctrl.get();
+
+    if (mode === 'quota_only') {
+      const now = Date.now();
+      setHasQuota(true);
+      ctrl.emit({
+        ...prev,
+        status: { state: 'idle' },
+        conversation: null,
+        rolling5h: buildBuckets(5, now, [0, 0, 0, 0, 0]),
+        rolling7d: buildBuckets(168, now, [0, 0, 0, 0, 0, 0, 0]),
+        monthToDateCostUsd: 0,
+        quota: prev.quota ?? createInitialSnapshot().quota,
+      });
+      return;
+    }
 
     let nextStatus: CaptureStatus;
     if (mode === 'live') {
@@ -175,13 +190,23 @@ function DevPreviewApp() {
       };
     }
 
+    const seed = createInitialSnapshot();
     ctrl.emit({
       ...prev,
       status: nextStatus,
-      conversation:
-        mode === 'idle'
-          ? null
-          : prev.conversation ?? createInitialSnapshot().conversation,
+      conversation: mode === 'idle' ? null : prev.conversation ?? seed.conversation,
+      rolling5h:
+        mode === 'live' && prev.rolling5h.totalTokens === 0
+          ? seed.rolling5h
+          : prev.rolling5h,
+      rolling7d:
+        mode === 'live' && prev.rolling7d.totalTokens === 0
+          ? seed.rolling7d
+          : prev.rolling7d,
+      monthToDateCostUsd:
+        mode === 'live' && prev.monthToDateCostUsd === 0
+          ? seed.monthToDateCostUsd
+          : prev.monthToDateCostUsd,
     });
   };
 
@@ -365,7 +390,9 @@ function DevPreviewApp() {
             {isDark ? '深色' : '浅色'}
           </button>
           <span style={sepStyle(isDark)} />
-          {(['live', 'idle', 'ENDPOINT_CHANGED', 'PARSE_FAILED'] as const).map((m) => (
+          {(
+            ['live', 'quota_only', 'idle', 'ENDPOINT_CHANGED', 'PARSE_FAILED'] as const
+          ).map((m) => (
             <button
               key={m}
               type="button"
@@ -374,11 +401,13 @@ function DevPreviewApp() {
             >
               {m === 'live'
                 ? 'Live'
-                : m === 'idle'
-                  ? 'Idle'
-                  : m === 'ENDPOINT_CHANGED'
-                    ? 'Err:协议'
-                    : 'Err:解析'}
+                : m === 'quota_only'
+                  ? '仅额度'
+                  : m === 'idle'
+                    ? 'Idle'
+                    : m === 'ENDPOINT_CHANGED'
+                      ? 'Err:协议'
+                      : 'Err:解析'}
             </button>
           ))}
           <span style={sepStyle(isDark)} />

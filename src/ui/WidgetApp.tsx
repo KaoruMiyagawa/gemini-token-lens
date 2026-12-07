@@ -40,9 +40,24 @@ interface UserPrefs {
 
 const POS_STORAGE_KEY = 'gtl-dock-pos-v2';
 const PREFS_STORAGE_KEY = 'gtl-prefs-v2';
+const LIMIT_OVERRIDE_STORAGE_KEY = 'gtl-limit-override-v1';
 
 const DEFAULT_POS: DockPosition = { mode: 'sill', offsetX: -12 };
 const DEFAULT_PREFS: UserPrefs = { autoRoam: true, warnPct: 75, dangerPct: 90 };
+
+function loadLimitOverride(): number | null {
+  try {
+    const raw = localStorage.getItem(LIMIT_OVERRIDE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return null;
+}
 
 function loadDockPos(): DockPosition {
   try {
@@ -159,7 +174,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [hoveredSeg, setHoveredSeg] = useState<SegmentKey | null>(null);
   const [localLimitOverride, setLocalLimitOverride] = useState<number | null>(
-    null,
+    () => loadLimitOverride(),
   );
 
   // Pet state machine
@@ -182,6 +197,20 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
 
   const isOpen = pinnedOpen || hoverOpen;
   const isError = snapshot.status.state === 'error';
+  const hasQuota =
+    snapshot.quota?.window5h != null || snapshot.quota?.weekly != null;
+  const isActivePet =
+    snapshot.status.state === 'live' || (!isError && hasQuota);
+  const isQuotaOnlyMode =
+    !isError &&
+    snapshot.conversation === null &&
+    snapshot.rolling7d.totalTokens === 0 &&
+    hasQuota;
+  const catVisualStatus: 'live' | 'idle' | 'error' = isError
+    ? 'error'
+    : isActivePet
+      ? 'live'
+      : 'idle';
 
   const lastTurn = snapshot.conversation?.lastTurn ?? null;
   const turnTotal = lastTurn
@@ -241,7 +270,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       isDragging ||
       isOpen ||
       isHoveringPet ||
-      snapshot.status.state !== 'live' ||
+      !isActivePet ||
       dockPosRef.current.mode !== 'sill'
     ) {
       if (!isDragging && catAction === 'walk') {
@@ -330,7 +359,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     isDragging,
     isOpen,
     isHoveringPet,
-    snapshot.status.state,
+    isActivePet,
     dockPos.mode,
   ]);
 
@@ -351,6 +380,25 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       // ignore
     }
   }, [prefs]);
+
+  useEffect(() => {
+    try {
+      if (
+        localLimitOverride !== null &&
+        Number.isFinite(localLimitOverride) &&
+        localLimitOverride > 0
+      ) {
+        localStorage.setItem(
+          LIMIT_OVERRIDE_STORAGE_KEY,
+          String(Math.round(localLimitOverride)),
+        );
+      } else {
+        localStorage.removeItem(LIMIT_OVERRIDE_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [localLimitOverride]);
 
   useEffect(() => {
     const sync = () => setTheme(detectHostTheme());
@@ -667,6 +715,19 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       ? dockPos.x < 280
       : Math.abs(dockPos.offsetX) > Math.max(180, rootWidth - 330);
 
+  const quotaAriaParts: string[] = [];
+  if (q5hPct !== null) quotaAriaParts.push(`5h ${Math.round(q5hPct)}%`);
+  if (q7dPct !== null) quotaAriaParts.push(`周 ${Math.round(q7dPct)}%`);
+
+  const catAriaLabel =
+    snapshot.status.state === 'error'
+      ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
+      : turnTotal > 0
+        ? `Gemini 小猫 · 本轮 ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
+        : quotaAriaParts.length > 0
+          ? `Gemini 小猫 · 官方限额 ${quotaAriaParts.join(' · ')}，点击展开，按住可拖动`
+          : 'Gemini 小猫 · 等待采集，点击展开，按住可拖动';
+
   const anchorStyle: React.CSSProperties =
     dockPos.mode === 'floating'
       ? { left: dockPos.x, top: dockPos.y }
@@ -759,56 +820,67 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
               })()
             ) : (
               <>
-                {/* Top Sliding Liquid Glass Scope Switcher + Limit + Settings */}
+                {/* Top Bar: Quota-Only Compact Header OR Full Scope Switcher */}
                 <div className="gtl-top-bar">
-                  <div
-                    className="gtl-scope-pill"
-                    role="tablist"
-                    aria-label="统计周期切换"
-                  >
-                    <span
-                      className="gtl-scope-thumb"
-                      aria-hidden="true"
-                      style={{ transform: `translateX(${scopeIndex * 100}%)` }}
-                    />
-                    {(
-                      [
-                        ['turn', '本轮'],
-                        ['day', '今日'],
-                        ['month', '本月'],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        role="tab"
-                        aria-selected={scope === key}
-                        className="gtl-scope-btn"
-                        data-active={scope === key}
-                        onClick={() => {
-                          setPinnedOpen(true);
-                          setScope(key);
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  {isQuotaOnlyMode ? (
+                    <span className="gtl-quota-header">
+                      <span className="gtl-dot" data-state="live" />
+                      <span>官方限额实时同步</span>
+                    </span>
+                  ) : (
+                    <div
+                      className="gtl-scope-pill"
+                      role="tablist"
+                      aria-label="统计周期切换"
+                    >
+                      <span
+                        className="gtl-scope-thumb"
+                        aria-hidden="true"
+                        style={{ transform: `translateX(${scopeIndex * 100}%)` }}
+                      />
+                      {(
+                        [
+                          ['turn', '本轮'],
+                          ['day', '今日'],
+                          ['month', '本月'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          role="tab"
+                          aria-selected={scope === key}
+                          className="gtl-scope-btn"
+                          data-active={scope === key}
+                          onClick={() => {
+                            setPinnedOpen(true);
+                            setScope(key);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   <div className="gtl-top-actions">
-                    <button
-                      type="button"
-                      className="gtl-limit-btn"
-                      data-severity={contextSeverity}
-                      aria-expanded={planOpen}
-                      onClick={() => {
-                        setPinnedOpen(true);
-                        setPrefsOpen(false);
-                        setPlanOpen((v) => !v);
-                      }}
-                    >
-                      {effectiveLimit ? `${formatTokens(effectiveLimit)} ▾` : '上限 ▾'}
-                    </button>
+                    {!isQuotaOnlyMode ? (
+                      <button
+                        type="button"
+                        className="gtl-limit-btn"
+                        data-severity={contextSeverity}
+                        aria-expanded={planOpen}
+                        onClick={() => {
+                          setPinnedOpen(true);
+                          setPrefsOpen(false);
+                          setPlanOpen((v) => !v);
+                        }}
+                      >
+                        {effectiveLimit
+                          ? `${formatTokens(effectiveLimit)} ▾`
+                          : '上限 ▾'}
+                      </button>
+                    ) : null}
 
                     <button
                       type="button"
@@ -839,7 +911,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                 ) : null}
 
                 {/* Plan Popover */}
-                {planOpen ? (
+                {!isQuotaOnlyMode && planOpen ? (
                   <PlanPopover
                     currentLimit={effectiveLimit}
                     currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
@@ -922,99 +994,101 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                   </div>
                 ) : null}
 
-                {/* Centered Optical Hero */}
-                <div className="gtl-hero" data-severity={contextSeverity}>
-                  <div className="gtl-hero-eyebrow">
-                    <span
-                      className="gtl-dot"
-                      data-state={snapshot.status.state}
-                    />
-                    <span>
-                      {scope === 'turn'
-                        ? (lastTurn?.model ?? 'Gemini')
-                        : scope === 'day'
-                          ? '近 24 小时累计'
-                          : '本月累计等效费用'}
-                    </span>
-                  </div>
-
-                  {scope === 'turn' ? (
-                    <>
-                      <div className="gtl-hero-tokens-row">
-                        <span className="gtl-hero-tokens">
-                          {turnTotal > 0 ? formatTokens(animatedTurnTokens) : '0'}
-                        </span>
-                        <span className="gtl-hero-unit">tokens</span>
-                      </div>
-                      <div className="gtl-hero-usd">
-                        <span>{formatUsd(animatedTurnUsd)}</span>
-                        <span className="gtl-dot-sep">·</span>
-                        <span>本月 {formatUsd(animatedMonthUsd)}</span>
-                      </div>
-                    </>
-                  ) : scope === 'day' ? (
-                    <>
-                      <div className="gtl-hero-tokens-row">
-                        <span className="gtl-hero-tokens">
-                          {todayTokens > 0
-                            ? formatTokens(animatedTodayTokens)
-                            : '0'}
-                        </span>
-                        <span className="gtl-hero-unit">tokens</span>
-                      </div>
-                      <div className="gtl-hero-usd">
-                        <span>{formatUsd(animatedTodayUsd)}</span>
-                        <span className="gtl-dot-sep">·</span>
-                        <span>近7日 {formatTokens(animated7dTokens)}</span>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="gtl-hero-tokens-row">
-                        <span className="gtl-hero-tokens">
-                          {formatUsd(animatedMonthUsd)}
-                        </span>
-                      </div>
-                      <div className="gtl-hero-usd">
-                        <span>近7日 {formatTokens(animated7dTokens)} tok</span>
-                        <span className="gtl-dot-sep">·</span>
-                        <span>{formatUsd(snapshot.rolling7d.totalCostUsd)}</span>
-                      </div>
-                    </>
-                  )}
-
-                  {/* Ultra-thin Optical Spectrum Line */}
-                  <div className="gtl-spectrum-wrap">
-                    <div
-                      className="gtl-spectrum-bar"
-                      data-hovering={hoveredSeg !== null}
-                      onMouseLeave={() => setHoveredSeg(null)}
-                    >
-                      {segments.map((seg) =>
-                        seg.tokens > 0 ? (
-                          <div
-                            key={seg.key}
-                            className={`gtl-spectrum-seg ${seg.className}`}
-                            data-active={hoveredSeg === seg.key}
-                            style={{ width: `${Math.max(seg.widthPct, 2)}%` }}
-                            onMouseEnter={() => setHoveredSeg(seg.key)}
-                          />
-                        ) : null,
-                      )}
+                {/* Centered Optical Hero (hidden in Quota-Only Mode) */}
+                {!isQuotaOnlyMode ? (
+                  <div className="gtl-hero" data-severity={contextSeverity}>
+                    <div className="gtl-hero-eyebrow">
+                      <span
+                        className="gtl-dot"
+                        data-state={snapshot.status.state}
+                      />
+                      <span>
+                        {scope === 'turn'
+                          ? (lastTurn?.model ?? 'Gemini')
+                          : scope === 'day'
+                            ? '近 24 小时累计'
+                            : '本月累计等效费用'}
+                      </span>
                     </div>
-                    {activeSeg ? (
-                      <div className="gtl-spectrum-hover">
-                        <span className={`gtl-swatch ${activeSeg.className}`} />
-                        <span>{activeSeg.label}</span>
-                        <span>{formatExactTokens(activeSeg.tokens)}</span>
-                        <span>({formatPercent(activeSeg.share)})</span>
+
+                    {scope === 'turn' ? (
+                      <>
+                        <div className="gtl-hero-tokens-row">
+                          <span className="gtl-hero-tokens">
+                            {turnTotal > 0 ? formatTokens(animatedTurnTokens) : '0'}
+                          </span>
+                          <span className="gtl-hero-unit">tokens</span>
+                        </div>
+                        <div className="gtl-hero-usd">
+                          <span>{formatUsd(animatedTurnUsd)}</span>
+                          <span className="gtl-dot-sep">·</span>
+                          <span>本月 {formatUsd(animatedMonthUsd)}</span>
+                        </div>
+                      </>
+                    ) : scope === 'day' ? (
+                      <>
+                        <div className="gtl-hero-tokens-row">
+                          <span className="gtl-hero-tokens">
+                            {todayTokens > 0
+                              ? formatTokens(animatedTodayTokens)
+                              : '0'}
+                          </span>
+                          <span className="gtl-hero-unit">tokens</span>
+                        </div>
+                        <div className="gtl-hero-usd">
+                          <span>{formatUsd(animatedTodayUsd)}</span>
+                          <span className="gtl-dot-sep">·</span>
+                          <span>近7日 {formatTokens(animated7dTokens)}</span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="gtl-hero-tokens-row">
+                          <span className="gtl-hero-tokens">
+                            {formatUsd(animatedMonthUsd)}
+                          </span>
+                        </div>
+                        <div className="gtl-hero-usd">
+                          <span>近7日 {formatTokens(animated7dTokens)} tok</span>
+                          <span className="gtl-dot-sep">·</span>
+                          <span>{formatUsd(snapshot.rolling7d.totalCostUsd)}</span>
+                        </div>
+                      </>
+                    )}
+
+                    {/* Ultra-thin Optical Spectrum Line */}
+                    <div className="gtl-spectrum-wrap">
+                      <div
+                        className="gtl-spectrum-bar"
+                        data-hovering={hoveredSeg !== null}
+                        onMouseLeave={() => setHoveredSeg(null)}
+                      >
+                        {segments.map((seg) =>
+                          seg.tokens > 0 ? (
+                            <div
+                              key={seg.key}
+                              className={`gtl-spectrum-seg ${seg.className}`}
+                              data-active={hoveredSeg === seg.key}
+                              style={{ width: `${Math.max(seg.widthPct, 2)}%` }}
+                              onMouseEnter={() => setHoveredSeg(seg.key)}
+                            />
+                          ) : null,
+                        )}
                       </div>
-                    ) : null}
+                      {activeSeg ? (
+                        <div className="gtl-spectrum-hover">
+                          <span className={`gtl-swatch ${activeSeg.className}`} />
+                          <span>{activeSeg.label}</span>
+                          <span>{formatExactTokens(activeSeg.tokens)}</span>
+                          <span>({formatPercent(activeSeg.share)})</span>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
+                ) : null}
 
                 {/* Side-by-Side Clear Glass Arc Gauges */}
-                <div className="gtl-arcs-grid">
+                <div className="gtl-arcs-grid" data-hero={isQuotaOnlyMode}>
                   <ArcGauge
                     title="5小时限额"
                     windowHours={5}
@@ -1033,86 +1107,94 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                   />
                 </div>
 
-                {/* One-Click Spring Detailed Drawer */}
-                <div className="gtl-detail-collapse" data-open={detailOpen}>
-                  <div className="gtl-detail-inner">
-                    <div className="gtl-detail-block">
-                      {lastTurn ? (
-                        <div className="gtl-tri-grid" data-severity={contextSeverity}>
-                          {segments.map((seg) => (
-                            <div key={seg.key} className="gtl-tri-cell">
-                              <span className="gtl-tri-head">
-                                <span
-                                  className={`gtl-swatch ${seg.className}`}
-                                />
-                                <span>{seg.label}</span>
+                {isQuotaOnlyMode ? (
+                  <div className="gtl-quota-footnote">
+                    当前网页端未下发单轮 Token 明细，已自动切换为官方限额模式
+                  </div>
+                ) : (
+                  <>
+                    {/* One-Click Spring Detailed Drawer */}
+                    <div className="gtl-detail-collapse" data-open={detailOpen}>
+                      <div className="gtl-detail-inner">
+                        <div className="gtl-detail-block">
+                          {lastTurn ? (
+                            <div className="gtl-tri-grid" data-severity={contextSeverity}>
+                              {segments.map((seg) => (
+                                <div key={seg.key} className="gtl-tri-cell">
+                                  <span className="gtl-tri-head">
+                                    <span
+                                      className={`gtl-swatch ${seg.className}`}
+                                    />
+                                    <span>{seg.label}</span>
+                                  </span>
+                                  <span className="gtl-tri-val">
+                                    {formatTokens(seg.tokens)}
+                                  </span>
+                                  <span className="gtl-tri-pct">
+                                    {formatPercent(seg.share)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          <div className="gtl-diag-grid">
+                            <div className="gtl-diag-cell">
+                              <span className="gtl-diag-label">按本轮估算余量</span>
+                              <span className="gtl-diag-val">
+                                {estRemainingTurns !== null
+                                  ? estRemainingTurns === 0
+                                    ? '已近上限'
+                                    : `约 ${estRemainingTurns} 轮`
+                                  : '—'}
                               </span>
-                              <span className="gtl-tri-val">
-                                {formatTokens(seg.tokens)}
-                              </span>
-                              <span className="gtl-tri-pct">
-                                {formatPercent(seg.share)}
+                              <span className="gtl-diag-sub">
+                                {effectiveLimit
+                                  ? `剩余 ${formatTokens(remainingTokens)}`
+                                  : '未设置上限'}
                               </span>
                             </div>
-                          ))}
-                        </div>
-                      ) : null}
+                            <div className="gtl-diag-cell">
+                              <span className="gtl-diag-label">Thinking 占比</span>
+                              <span className="gtl-diag-val">
+                                {thinkingShare !== null
+                                  ? formatPercent(thinkingShare)
+                                  : '—'}
+                              </span>
+                              <span className="gtl-diag-sub">{thinkingDiag}</span>
+                            </div>
+                          </div>
 
-                      <div className="gtl-diag-grid">
-                        <div className="gtl-diag-cell">
-                          <span className="gtl-diag-label">按本轮估算余量</span>
-                          <span className="gtl-diag-val">
-                            {estRemainingTurns !== null
-                              ? estRemainingTurns === 0
-                                ? '已近上限'
-                                : `约 ${estRemainingTurns} 轮`
-                              : '—'}
-                          </span>
-                          <span className="gtl-diag-sub">
-                            {effectiveLimit
-                              ? `剩余 ${formatTokens(remainingTokens)}`
-                              : '未设置上限'}
-                          </span>
-                        </div>
-                        <div className="gtl-diag-cell">
-                          <span className="gtl-diag-label">Thinking 占比</span>
-                          <span className="gtl-diag-val">
-                            {thinkingShare !== null
-                              ? formatPercent(thinkingShare)
-                              : '—'}
-                          </span>
-                          <span className="gtl-diag-sub">{thinkingDiag}</span>
+                          <div className="gtl-rate-strip">
+                            <span className="gtl-rate-label">5h 平均速率</span>
+                            <span className="gtl-rate-val">
+                              {formatTokens(rate5hTokensPerHr)}/h ·{' '}
+                              {formatUsd(rate5hUsdPerHr)}/h
+                            </span>
+                          </div>
+
+                          <BurnChart
+                            rolling5h={snapshot.rolling5h}
+                            rolling7d={snapshot.rolling7d}
+                          />
                         </div>
                       </div>
-
-                      <div className="gtl-rate-strip">
-                        <span className="gtl-rate-label">5h 平均速率</span>
-                        <span className="gtl-rate-val">
-                          {formatTokens(rate5hTokensPerHr)}/h ·{' '}
-                          {formatUsd(rate5hUsdPerHr)}/h
-                        </span>
-                      </div>
-
-                      <BurnChart
-                        rolling5h={snapshot.rolling5h}
-                        rolling7d={snapshot.rolling7d}
-                      />
                     </div>
-                  </div>
-                </div>
 
-                <button
-                  type="button"
-                  className="gtl-footer-btn"
-                  aria-expanded={detailOpen}
-                  onClick={() => {
-                    setPinnedOpen(true);
-                    setDetailOpen((v) => !v);
-                  }}
-                >
-                  <span>{detailOpen ? '收起详细' : '详细速率与诊断'}</span>
-                  <span aria-hidden="true">{detailOpen ? '▴' : '▾'}</span>
-                </button>
+                    <button
+                      type="button"
+                      className="gtl-footer-btn"
+                      aria-expanded={detailOpen}
+                      onClick={() => {
+                        setPinnedOpen(true);
+                        setDetailOpen((v) => !v);
+                      }}
+                    >
+                      <span>{detailOpen ? '收起详细' : '详细速率与诊断'}</span>
+                      <span aria-hidden="true">{detailOpen ? '▴' : '▾'}</span>
+                    </button>
+                  </>
+                )}
               </>
             )}
           </div>
@@ -1125,17 +1207,13 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
           data-open={isOpen}
           data-dragging={isDragging}
           aria-expanded={isOpen}
-          aria-label={
-            snapshot.status.state === 'error'
-              ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
-              : `Gemini 小猫 · 本轮 ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
-          }
+          aria-label={catAriaLabel}
           title="点击展开面板 · 按住拎起小猫拖拽"
           onPointerDown={handleCatPointerDown}
           onClick={handleCatClick}
         >
           <GeminiCat
-            status={snapshot.status.state}
+            status={catVisualStatus}
             severity={overallSeverity}
             action={catAction}
             facing={catFacing}
