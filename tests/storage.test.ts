@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateMonthToDate, aggregateRollingWindow, aggregateConversation, createUsageLog, currentQuota, quotaStorageKey } from '../src/core/storage';
+import {
+  aggregateConversation, aggregateMonthToDate, aggregateMonthToDateTokens, aggregateRollingWindow,
+  createUsageLog, currentQuota, quotaStorageKey,
+} from '../src/core/storage';
 import type { UsageEvent } from '../src/core/storage';
 import { createWidgetStore } from '../src/core/widgetStore';
 
@@ -42,6 +45,25 @@ describe('usage aggregation', () => {
   it('counts local month-to-date usage across conversations and excludes future timestamps', () => {
     const start = new Date(2026, 11, 1).getTime();
     expect(aggregateMonthToDate([event('old', start - 1), event('start', start, 'b'), event('now', now), event('future', now + 1)], now)).toBe(0.5);
+  });
+
+  it('sums input, thinking and output tokens from official and estimated turns across conversations', () => {
+    const official = event('official', now - hour);
+    const estimated = event('estimated', now, 'b');
+    estimated.turn = { ...estimated.turn, inputTokens: 10, thinkingTokens: 0, outputTokens: 4, estimated: true };
+
+    expect(aggregateMonthToDateTokens([official, estimated], now)).toBe(29);
+  });
+
+  it('counts tokens from local month start through now and excludes timestamps outside that range', () => {
+    const start = new Date(2026, 11, 1).getTime();
+    const events = [event('old', start - 1), event('start', start), event('now', now), event('future', now + 1)];
+
+    expect(aggregateMonthToDateTokens(events, now)).toBe(30);
+  });
+
+  it('returns zero month-to-date tokens for an empty log', () => {
+    expect(aggregateMonthToDateTokens([], now)).toBe(0);
   });
 
   it('aggregates only the selected conversation and leaves unknown limits unset', () => {

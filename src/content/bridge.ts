@@ -5,8 +5,8 @@ import {
 } from '../background/protocol';
 import type { CaptureStatus, WidgetSnapshot } from '../contracts/usage';
 import { calculateTurnCostUsd } from '../core/pricing';
-import { aggregateConversation, aggregateMonthToDate, aggregateRollingWindow, createUsageLog, currentQuota,
-  isUsageStorageKey, quotaStorageKey, type QuotaCacheEntry } from '../core/storage';
+import { aggregateConversation, aggregateMonthToDate, aggregateMonthToDateTokens, aggregateRollingWindow,
+  createUsageLog, currentQuota, isUsageStorageKey, quotaStorageKey, type QuotaCacheEntry } from '../core/storage';
 import { createWidgetStore } from '../core/widgetStore';
 import { mountWidget } from '../ui/mount';
 import { CAPTURE_CHANNEL, captureMessageSchema } from './captureMessage';
@@ -48,6 +48,7 @@ function snapshot(now: number): WidgetSnapshot {
     rolling5h: aggregateRollingWindow(data.events, 5, now),
     rolling7d: aggregateRollingWindow(data.events, 168, now),
     monthToDateCostUsd: aggregateMonthToDate(data.events, now),
+    monthToDateTokens: aggregateMonthToDateTokens(data.events, now),
     quota: currentQuota(quota, now),
   };
 }

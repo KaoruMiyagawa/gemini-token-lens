@@ -297,9 +297,23 @@ export function aggregateRollingWindow(events: readonly UsageEvent[], windowHour
   return { windowHours, totalTokens, totalCostUsd, buckets, ...(estimated && { estimated }) };
 }
 
-export function aggregateMonthToDate(events: readonly UsageEvent[], now: number): number {
+function sumMonthToDate(
+  events: readonly UsageEvent[],
+  now: number,
+  valueForTurn: (turn: TurnTokenUsage) => number,
+): number {
   const start = localMonthStart(now);
-  return events.reduce((total, { turn }) => turn.timestamp >= start && turn.timestamp <= now ? total + turn.costUsd : total, 0);
+  return events.reduce((total, { turn }) => {
+    return turn.timestamp >= start && turn.timestamp <= now ? total + valueForTurn(turn) : total;
+  }, 0);
+}
+
+export function aggregateMonthToDate(events: readonly UsageEvent[], now: number): number {
+  return sumMonthToDate(events, now, turn => turn.costUsd);
+}
+
+export function aggregateMonthToDateTokens(events: readonly UsageEvent[], now: number): number {
+  return sumMonthToDate(events, now, turn => turn.inputTokens + turn.thinkingTokens + turn.outputTokens);
 }
 
 export function aggregateConversation(events: readonly UsageEvent[], conversationId: string | null): ConversationMetrics | null {
