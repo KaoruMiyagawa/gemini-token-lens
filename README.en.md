@@ -61,6 +61,8 @@ Click **"Detailed Rates & Diagnostics"** to expand the analytical drawer:
   - Presets: **Free** (32K / $0), **AI Pro** (1M / $20), **AI Ultra** (2M / $250);
   - Custom context limits (K tokens) and monthly subscription fees (USD).
 - **Preferences Drawer (`⚙`)**:
+  - Set the interface language to Auto (browser language), Simplified Chinese, or English;
+  - Use **Export JSON** to save your usage ledger and **Import JSON** to merge a backup. The panel reports how many records were added, upgraded, or skipped;
   - Toggle autonomous roaming on/off;
   - Adjustable amber warning (50%–85%) and danger redline (65%–95%) thresholds;
   - One-click "Return to chat bar" reset button for floating mode.
@@ -118,9 +120,12 @@ The production bundle will be generated in the **`dist/`** directory.
 Google provides no API to query retroactive account-wide historical tokens. The extension establishes a permanent counter seeded from existing local storage upon setup, ensuring durable, forward-looking accumulation.
 
 ### Q3: Will I lose my usage data if I switch computers or clear my browser?
-Data is stored locally in your Chrome profile (`chrome.storage.local`):
-- Month rollovers and retention cleanups of old detail logs **never decrement the All-Time total**;
-- Uninstalling the extension or clearing the browser profile will wipe local extension storage.
+Your usage ledger is saved in your current Chrome profile. The All-Time total survives month rollovers and automatic cleanup of older entries.
+
+1. Before switching computers, uninstalling the extension, or resetting your Chrome profile, open **⚙ → Export JSON** and save the file outside the profile.
+2. Install the extension in the new profile, then open **⚙ → Import JSON** and choose the file. The backup merges into your existing ledger. Duplicate turns are skipped, and official records can replace local estimates.
+
+The backup includes your usage ledger and tracking start date. Your monthly fee and panel preferences stay in each profile and can be set again on the new device.
 
 ### Q4: Why does the panel start in "Quota-Only Mode"?
 On a clean session with no active dialogue, the panel automatically defaults to a streamlined Quota-Only Mode highlighting official 5h/weekly meters. Once a message is sent and returned, the full token spectrum, splits, and diagnostics activate automatically.
@@ -146,7 +151,7 @@ Open `http://localhost:5173/src/ui/preview.html` in your browser.
 ### Verification Suite
 ```sh
 npx tsc --noEmit    # TypeScript static analysis
-npm test            # Vitest test suite (135/135 tests passing)
+npm test            # Run the Vitest suite
 npm run build       # Full production build
 ```
 
