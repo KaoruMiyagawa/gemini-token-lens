@@ -69,16 +69,17 @@
 
 ## 快速安装
 
-本项目采用 Chrome 扩展 Manifest V3 标准开发，支持从源码极速构建。
+需要 **Chrome 126 或更高版本**（推荐，支持现代 SVG 滤镜特性）。支持直接下载预构建包或从源码自行构建。
 
-### 环境准备
-- **Chrome 126 或更高版本**（推荐，支持现代 SVG 滤镜特性）
-- **Node.js 24 或 26**（及 npm）
+### 方式一：直接下载预构建包（推荐，无需 Node.js）
+1. 前往 [GitHub Releases](https://github.com/KaoruMiyagawa/gemini-token-lens/releases) 下载最新版的 `gemini-token-lens-v*.zip`；
+2. 将压缩包解压到本地固定目录（不要删除该目录）。
 
-### 构建步骤
+### 方式二：从源码构建
+需要 **Node.js 24 或 26**（及 npm）：
 ```sh
 # 1. 克隆代码仓库
-git clone [https://github.com/KaoruMiyagawa/gemini-token-lens.git](https://github.com/KaoruMiyagawa/gemini-token-lens.git)
+git clone https://github.com/KaoruMiyagawa/gemini-token-lens.git
 cd gemini-token-lens
 
 # 2. 安装依赖并构建
@@ -90,7 +91,7 @@ npm run build
 ### 加载扩展
 1. 在 Chrome 浏览器地址栏输入 `chrome://extensions` 并回车；
 2. 打开右上角的 **「开发者模式」** 开关；
-3. 点击左上角 **「加载已解压的扩展程序」**，选择项目的 **`dist/`** 目录；
+3. 点击左上角 **「加载已解压的扩展程序」**，选择解压后的文件夹（或源码构建生成的 **`dist/`** 目录）；
 4. 打开并登录 [Gemini 网页端](https://gemini.google.com/app)，输入框旁即可看到紫色像素猫。
 
 > **小提示**：后续拉取新代码或自行修改后，只需再次运行 `npm run build`，在 `chrome://extensions` 页面点击本插件卡片上的刷新按钮，然后刷新 Gemini 网页即可生效。
@@ -162,7 +163,8 @@ src/
 
 ---
 
-## 相关文档
+## 相关文档与协议
 
 - 各版本的新增和修复见 [更新日志](CHANGELOG.md)
 - 架构演进、存储策略与调试方式见 [开发日志](DEVLOG.md)
+- 本项目采用 [MIT License](LICENSE) 开源

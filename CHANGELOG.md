@@ -8,10 +8,15 @@
 
 ## 待发布 / Unreleased
 
-- 首页提供中英文版本，补充使用优势、安装指南与版本记录入口。
-- 增加本更新日志，补录从首个开发提交到目前为止的版本演进。
+暂无。
 
-## 总计与项目主页 · 2026-12-08
+## V1.1.2 · 2026-12-08
+
+- 同步扩展与包版本号至 `1.1.2`，提供可直接解压加载的 GitHub Releases 预构建压缩包，并补充 MIT 开源协议（`LICENSE`）。
+- 完善中英文首页（`README.md` / `README.en.md`），系统整理功能特性、数据精度口径、常见问题（FAQ）与源码目录结构。[57ee964](https://github.com/KaoruMiyagawa/gemini-token-lens/commit/57ee964)
+- 首页提供中英文双语入口与版本记录文档，补录从首个开发提交到目前为止的完整更新日志。[4eed8c1](https://github.com/KaoruMiyagawa/gemini-token-lens/commit/4eed8c1)
+
+### 包含的「总计」与首页更新
 
 - 面板改用「今日 / 本月 / 总计」，默认打开「今日」。「总计」显示累计 Token、API 等效费用和起算日期，当前会话光谱与官方额度仍可在同一面板查看。[c2e641a](https://github.com/KaoruMiyagawa/gemini-token-lens/commit/c2e641a)
 - README 补充收起面板也会自动统计、刷新，以及总计在当前浏览器配置下跨月保留的说明。[7111aa8](https://github.com/KaoruMiyagawa/gemini-token-lens/commit/7111aa8)

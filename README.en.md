@@ -69,16 +69,17 @@ Click **"Detailed Rates & Diagnostics"** to expand the analytical drawer:
 
 ## Quick Start
 
-Gemini Token Lens is built to Chrome Extension Manifest V3 standards.
+Requires **Chrome 126 or later** (recommended for modern SVG filter rendering). You can install from a prebuilt release or build from source.
 
-### Prerequisites
-- **Chrome 126 or later** (recommended for modern SVG filter rendering)
-- **Node.js 24 or 26** (and npm)
+### Option 1: Prebuilt Release (Recommended, No Node.js Required)
+1. Download the latest `gemini-token-lens-v*.zip` from [GitHub Releases](https://github.com/KaoruMiyagawa/gemini-token-lens/releases);
+2. Extract the archive to a permanent local folder.
 
-### Build from Source
+### Option 2: Build from Source
+Requires **Node.js 24 or 26** (and npm):
 ```sh
 # 1. Clone the repository
-git clone [https://github.com/KaoruMiyagawa/gemini-token-lens.git](https://github.com/KaoruMiyagawa/gemini-token-lens.git)
+git clone https://github.com/KaoruMiyagawa/gemini-token-lens.git
 cd gemini-token-lens
 
 # 2. Install dependencies & build
@@ -90,7 +91,7 @@ The production bundle will be generated in the **`dist/`** directory.
 ### Load into Chrome
 1. Navigate to `chrome://extensions` in your Chrome browser;
 2. Enable **Developer mode** in the top-right corner;
-3. Click **Load unpacked** in the top-left corner and select the **`dist/`** directory;
+3. Click **Load unpacked** in the top-left corner and select the extracted folder (or the **`dist/`** directory if built from source);
 4. Open and sign in to [Gemini on the web](https://gemini.google.com/app)—the purple pixel cat will appear beside the chat prompt bar.
 
 > **Tip**: After pulling new commits or modifying code, simply run `npm run build`, click the reload icon on the extension card in `chrome://extensions`, and refresh your Gemini tab.
@@ -162,7 +163,8 @@ src/
 
 ---
 
-## Documentation
+## Documentation & License
 
 - Release highlights and version history: [Changelog](CHANGELOG.md)
 - Architecture, storage strategy, and debugging notes: [Development Log](DEVLOG.md) (in Chinese)
+- Released under the [MIT License](LICENSE)

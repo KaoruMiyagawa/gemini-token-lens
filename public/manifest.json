@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Token Lens",
-  "version": "0.1.0",
+  "version": "1.1.2",
   "description": "Track reported Gemini token usage and equivalent API costs locally.",
   "minimum_chrome_version": "126",
   "permissions": ["storage"],
