@@ -73,6 +73,9 @@ function createInitialSnapshot(): WidgetSnapshot {
     rolling7d,
     monthToDateCostUsd: 37.04,
     monthToDateTokens: 7_840_000,
+    allTimeTokens: 24_620_000,
+    allTimeCostUsd: 118.45,
+    trackingSince: now - 42 * 24 * 3_600_000,
     quota: {
       window5h: {
         percentUsed: 38,
@@ -125,6 +128,9 @@ function createEstimatedSnapshot(): WidgetSnapshot {
     rolling7d,
     monthToDateCostUsd: 0.84,
     monthToDateTokens: 168_400,
+    allTimeTokens: 542_800,
+    allTimeCostUsd: 2.61,
+    trackingSince: now - 14 * 24 * 3_600_000,
     quota: {
       window5h: {
         percentUsed: 39,
@@ -277,6 +283,9 @@ function DevPreviewApp() {
         rolling7d: buildBuckets(168, now, [0, 0, 0, 0, 0, 0, 0]),
         monthToDateCostUsd: 0,
         monthToDateTokens: 0,
+        allTimeTokens: 0,
+        allTimeCostUsd: 0,
+        trackingSince: null,
         quota: {
           ...baseQuota,
           observedAt: now - 180_000,
@@ -392,6 +401,9 @@ function DevPreviewApp() {
       status: { state: 'live' },
       monthToDateCostUsd: Number((prev.monthToDateCostUsd + addedCost).toFixed(4)),
       monthToDateTokens: (prev.monthToDateTokens ?? 0) + addedTokens,
+      allTimeTokens: (prev.allTimeTokens ?? 0) + addedTokens,
+      allTimeCostUsd: Number(((prev.allTimeCostUsd ?? 0) + addedCost).toFixed(4)),
+      trackingSince: prev.trackingSince ?? Date.now(),
       rolling5h: bumpLastBucket(prev.rolling5h),
       rolling7d: bumpLastBucket(prev.rolling7d),
       quota: nextQuota,

@@ -66,6 +66,12 @@ export function formatQuotaDeltaPct(deltaPct: number): string {
   return `+${Math.round(deltaPct)}%`;
 }
 
+export function formatTrackingSince(timestamp: number): string {
+  const d = new Date(timestamp);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `自 ${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} 起`;
+}
+
 export function formatExactTokens(tokens: number): string {
   const safe = Number.isFinite(tokens) && tokens >= 0 ? Math.round(tokens) : 0;
   return safe.toLocaleString('en-US');

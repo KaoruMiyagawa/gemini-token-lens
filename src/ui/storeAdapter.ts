@@ -19,6 +19,9 @@ const EMPTY_SNAPSHOT: WidgetSnapshot = {
   rolling7d: { windowHours: 168, totalTokens: 0, totalCostUsd: 0, buckets: [] },
   monthToDateCostUsd: 0,
   monthToDateTokens: 0,
+  allTimeTokens: 0,
+  allTimeCostUsd: 0,
+  trackingSince: null,
   quota: null,
 };
 

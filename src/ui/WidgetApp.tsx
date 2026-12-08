@@ -15,6 +15,7 @@ import {
   formatQuotaDeltaPct,
   formatSyncAge,
   formatTokens,
+  formatTrackingSince,
   formatUsd,
   getErrorGuidance,
   type ContextSeverity,
@@ -29,7 +30,7 @@ import {
 } from './storeAdapter';
 import { useAnimatedNumber } from './useAnimatedNumber';
 
-type TimeScope = 'turn' | 'day' | 'month';
+type TimeScope = 'day' | 'month' | 'total';
 type SegmentKey = 'input' | 'thinking' | 'output';
 
 type DockPosition =
@@ -170,7 +171,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const snapshot = useWidgetSnapshot(store);
 
   const [theme, setTheme] = useState<'dark' | 'light'>(() => detectHostTheme());
-  const [scope, setScope] = useState<TimeScope>('turn');
+  const [scope, setScope] = useState<TimeScope>('day');
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
@@ -248,13 +249,15 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const todayTokens = todayBucket?.totalTokens ?? 0;
   const todayUsd = todayBucket?.totalCostUsd ?? 0;
   const monthTokens = snapshot.monthToDateTokens ?? 0;
+  const allTimeTokens = snapshot.allTimeTokens ?? 0;
+  const allTimeCostUsd = snapshot.allTimeCostUsd ?? 0;
 
-  const animatedTurnTokens = useAnimatedNumber(turnTotal, 460);
   const animatedTodayTokens = useAnimatedNumber(todayTokens, 460);
   const animatedMonthTokens = useAnimatedNumber(monthTokens, 460);
-  const animatedTurnUsd = useAnimatedNumber(lastTurn?.costUsd ?? 0, 460);
+  const animatedAllTimeTokens = useAnimatedNumber(allTimeTokens, 460);
   const animatedTodayUsd = useAnimatedNumber(todayUsd, 460);
   const animatedMonthUsd = useAnimatedNumber(snapshot.monthToDateCostUsd, 460);
+  const animatedAllTimeUsd = useAnimatedNumber(allTimeCostUsd, 460);
   const animated7dTokens = useAnimatedNumber(snapshot.rolling7d.totalTokens, 460);
 
   const rate5hTokensPerHr = snapshot.rolling5h.totalTokens / 5;
@@ -801,7 +804,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     : [];
 
   const activeSeg = segments.find((s) => s.key === hoveredSeg) ?? null;
-  const scopeIndex = scope === 'turn' ? 0 : scope === 'day' ? 1 : 2;
+  const scopeIndex = scope === 'day' ? 0 : scope === 'month' ? 1 : 2;
 
   // Smart popover placement so the Liquid Glass card never clips off-screen
   const rootWidth = rootRef.current?.getBoundingClientRect().width ?? 600;
@@ -841,11 +844,13 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const catAriaLabel =
     snapshot.status.state === 'error'
       ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
-      : turnTotal > 0
-        ? `Gemini 小猫 · 本轮 ${formatTokens(turnTotal)} tokens，点击展开，按住可拖动`
+      : todayTokens > 0
+        ? `Gemini 小猫 · 今日 ${formatTokens(todayTokens)} tokens，点击展开，按住可拖动`
         : quotaAriaParts.length > 0
           ? `Gemini 小猫 · 官方限额 ${quotaAriaParts.join(' · ')}，点击展开，按住可拖动`
-          : 'Gemini 小猫 · 等待采集，点击展开，按住可拖动';
+          : allTimeTokens > 0
+            ? `Gemini 小猫 · 累计 ${formatTokens(allTimeTokens)} tokens，点击展开，按住可拖动`
+            : 'Gemini 小猫 · 等待采集，点击展开，按住可拖动';
 
   const anchorStyle: React.CSSProperties =
     dockPos.mode === 'floating'
@@ -964,9 +969,9 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                       />
                       {(
                         [
-                          ['turn', '本轮'],
                           ['day', '今日'],
                           ['month', '本月'],
+                          ['total', '总计'],
                         ] as const
                       ).map(([key, label]) => (
                         <button
@@ -1181,31 +1186,15 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         data-state={snapshot.status.state}
                       />
                       <span>
-                        {scope === 'turn'
-                          ? (lastTurn?.model ?? 'Gemini')
-                          : scope === 'day'
-                            ? '近 24 小时累计'
-                            : '本月累计'}
+                        {scope === 'day'
+                          ? '近 24 小时累计'
+                          : scope === 'month'
+                            ? '本月累计'
+                            : '历史累计'}
                       </span>
                     </div>
 
-                    {scope === 'turn' ? (
-                      <>
-                        <div className="gtl-hero-tokens-row">
-                          <span className="gtl-hero-tokens">
-                            {turnTotal > 0
-                              ? formatTokens(animatedTurnTokens)
-                              : '0'}
-                          </span>
-                          <span className="gtl-hero-unit">tokens</span>
-                        </div>
-                        <div className="gtl-hero-usd">
-                          <span>{formatUsd(animatedTurnUsd)}</span>
-                          <span className="gtl-dot-sep">·</span>
-                          <span>本月 {formatUsd(animatedMonthUsd)}</span>
-                        </div>
-                      </>
-                    ) : scope === 'day' ? (
+                    {scope === 'day' ? (
                       <>
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
@@ -1216,12 +1205,16 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                           <span className="gtl-hero-unit">tokens</span>
                         </div>
                         <div className="gtl-hero-usd">
-                          <span>{formatUsd(animatedTodayUsd)}</span>
-                          <span className="gtl-dot-sep">·</span>
+                          {todayUsd > 0 ? (
+                            <>
+                              <span>{formatUsd(animatedTodayUsd)}</span>
+                              <span className="gtl-dot-sep">·</span>
+                            </>
+                          ) : null}
                           <span>近7日 {formatTokens(animated7dTokens)}</span>
                         </div>
                       </>
-                    ) : (
+                    ) : scope === 'month' ? (
                       <>
                         <div className="gtl-hero-tokens-row">
                           <span className="gtl-hero-tokens">
@@ -1239,6 +1232,35 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                             </>
                           ) : null}
                           <span>近7日 {formatTokens(animated7dTokens)}</span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="gtl-hero-tokens-row">
+                          <span className="gtl-hero-tokens">
+                            {allTimeTokens > 0
+                              ? formatTokens(animatedAllTimeTokens)
+                              : '0'}
+                          </span>
+                          <span className="gtl-hero-unit">tokens</span>
+                        </div>
+                        <div className="gtl-hero-usd">
+                          {typeof snapshot.trackingSince === 'number' &&
+                          Number.isFinite(snapshot.trackingSince) ? (
+                            <span>
+                              {formatTrackingSince(snapshot.trackingSince)}
+                            </span>
+                          ) : allTimeCostUsd <= 0 ? (
+                            <span>跨周期累计</span>
+                          ) : null}
+                          {typeof snapshot.trackingSince === 'number' &&
+                          Number.isFinite(snapshot.trackingSince) &&
+                          allTimeCostUsd > 0 ? (
+                            <span className="gtl-dot-sep">·</span>
+                          ) : null}
+                          {allTimeCostUsd > 0 ? (
+                            <span>{formatUsd(animatedAllTimeUsd)}</span>
+                          ) : null}
                         </div>
                       </>
                     )}
