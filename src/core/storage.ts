@@ -8,6 +8,8 @@ export interface UsageEvent {
   turn: TurnTokenUsage;
 }
 
+export type BackupMergeResult = { added: number; upgraded: number; skipped: number };
+
 type StorageArea = {
   get(keys?: string | string[] | null): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
@@ -22,6 +24,8 @@ const logPrefix = 'gemini-token-lens:v1:turn:';
 const feeKey = 'gemini-token-lens:v1:subscriptionMonthlyUsd';
 const allTimeKey = 'gemini-token-lens:v1:allTime';
 const quotaPrefix = 'gemini-token-lens:v1:quota:';
+const backupFormat = 'gemini-token-lens:backup:v1';
+const maxTimestamp = 8_640_000_000_000_000;
 const hourMs = 3_600_000;
 const resetToleranceMs = 60_000;
 const quotaWindows = ['window5h', 'weekly'] as const;
@@ -57,6 +61,28 @@ const allTimeSchema = z.strictObject({
 type TurnContribution = z.infer<typeof contributionSchema>;
 type StoredTurn = UsageEvent | TurnContribution;
 type AllTimeUsage = z.infer<typeof allTimeSchema>;
+
+const backupEntrySchema = z.strictObject({
+  key: z.string().check(z.refine(key =>
+    key.startsWith(logPrefix) && /^[\w-]{1,128}:[\w-]{1,128}$/.test(key.slice(logPrefix.length)))),
+  record: z.union([eventSchema, contributionSchema]),
+}).check(
+  z.refine(({ key, record }) => !('turn' in record) || key === turnStorageKey(record),
+    { error: 'Storage key does not match the turn identity' }),
+  z.refine(({ record }) => {
+    const { tokens, timestamp } = contributionOf(record);
+    return Number.isSafeInteger(tokens) && timestamp <= maxTimestamp;
+  }, { error: 'Turn exceeds supported token count or timestamp bounds' }),
+);
+const backupSchema = z.strictObject({
+  schema: z.literal(backupFormat),
+  entries: z.array(backupEntrySchema),
+  trackingSince: z.optional(z.nullable(count.check(z.lte(maxTimestamp)))),
+}).check(z.refine(({ entries, trackingSince }) => {
+  if (trackingSince === undefined) return true;
+  if (entries.length === 0) return trackingSince === null;
+  return trackingSince !== null && entries.every(({ record }) => trackingSince <= contributionOf(record).timestamp);
+}, { error: 'Tracking start disagrees with the turn timestamps', path: ['trackingSince'] }));
 
 const feeSchema = z.nullable(z.number().check(z.nonnegative()));
 const quotaWindowFields = {
@@ -154,6 +180,10 @@ function officialReplacement(event: UsageEvent): UsageEvent {
   return { ...event, turn: { ...event.turn, estimated: false } };
 }
 
+function turnStorageKey(event: UsageEvent): string {
+  return `${logPrefix}${event.conversationId}:${event.turn.turnId}`;
+}
+
 function readStoredTurns(items: Record<string, unknown>): Map<string, StoredTurn> {
   const turns = new Map<string, StoredTurn>();
   for (const [key, value] of Object.entries(items)) {
@@ -174,10 +204,18 @@ function contributionOf(record: StoredTurn): TurnContribution {
   return { tokens: inputTokens + thinkingTokens + outputTokens, costUsd, timestamp, estimated: estimated === true };
 }
 
-function addContribution(totals: AllTimeUsage, next: TurnContribution, previous?: TurnContribution): AllTimeUsage {
+function contributionDifference(next: TurnContribution, previous?: TurnContribution) {
   return {
-    allTimeTokens: totals.allTimeTokens + (next.tokens - (previous?.tokens ?? 0)),
-    allTimeCostUsd: Math.max(0, totals.allTimeCostUsd + (next.costUsd - (previous?.costUsd ?? 0))),
+    tokens: next.tokens - (previous?.tokens ?? 0),
+    costUsd: next.costUsd - (previous?.costUsd ?? 0),
+  };
+}
+
+function addContribution(totals: AllTimeUsage, next: TurnContribution, previous?: TurnContribution): AllTimeUsage {
+  const difference = contributionDifference(next, previous);
+  return {
+    allTimeTokens: totals.allTimeTokens + difference.tokens,
+    allTimeCostUsd: Math.max(0, totals.allTimeCostUsd + difference.costUsd),
     trackingSince: Math.min(totals.trackingSince ?? next.timestamp, next.timestamp),
   };
 }
@@ -195,6 +233,14 @@ function readAllTime(items: Record<string, unknown>): AllTimeUsage | undefined {
   return parsed.data;
 }
 
+function validateBackup(value: unknown): z.infer<typeof backupSchema> {
+  const result = backupSchema.safeParse(value);
+  if (result.success) return result.data;
+  const issue = result.error.issues[0];
+  const path = issue?.path.join('.');
+  throw new Error(`Invalid Gemini usage backup${path ? ` at ${path}` : ''}: ${issue?.message ?? 'invalid format'}`);
+}
+
 export function validateSubscriptionFee(value: unknown): number | null {
   const result = feeSchema.safeParse(value);
   if (!result.success) throw new Error('Subscription monthly fee must be a finite, nonnegative dollar amount or null');
@@ -209,7 +255,7 @@ export function createUsageLog(area: StorageArea, requestAllTimeInitialization?:
   // The worker serializes edits to usage events, their totals, and quota windows.
   let writeTail: Promise<void> = Promise.resolve();
 
-  function enqueue(write: () => Promise<void>): Promise<void> {
+  function enqueue<Result>(write: () => Promise<Result>): Promise<Result> {
     const pending = writeTail.then(write);
     // The caller receives the original error. Later writes still get a turn.
     writeTail = pending.then(() => undefined, () => undefined);
@@ -250,6 +296,92 @@ export function createUsageLog(area: StorageArea, requestAllTimeInitialization?:
       }
       return { events, subscriptionMonthlyUsd: validateSubscriptionFee(items[feeKey] ?? null), ...allTime };
     },
+    exportBackup(): Promise<string> {
+      return enqueue(async () => {
+        const items = await area.get(null);
+        const turns = readStoredTurns(items);
+        const { trackingSince } = readAllTime(items) ?? backfillAllTime(turns.values());
+        const entries = Array.from(turns, ([key, record]) => ({ key, record }));
+        return JSON.stringify(validateBackup({ schema: backupFormat, entries, trackingSince }));
+      });
+    },
+    async importBackup(rawJson: string): Promise<BackupMergeResult> {
+      let value: unknown;
+      try {
+        value = JSON.parse(rawJson);
+      } catch (cause) {
+        throw new Error('Invalid JSON in the Gemini usage backup', { cause });
+      }
+      const backup = validateBackup(value);
+      const entries = new Map<string, StoredTurn>();
+      for (const { key, record } of backup.entries) {
+        const previous = entries.get(key);
+        if (!previous) entries.set(key, record);
+        else if (contributionOf(previous).estimated && !contributionOf(record).estimated) {
+          entries.set(key, 'turn' in record ? officialReplacement(record) : record);
+        }
+      }
+
+      return enqueue(async () => {
+        const items = await area.get(null);
+        const storedTurns = readStoredTurns(items);
+        const current = readAllTime(items) ?? backfillAllTime(storedTurns.values());
+        let trackingSince = current.trackingSince;
+        let tokensDelta = 0n;
+        let costUsdDelta = 0;
+        const changes: Record<string, StoredTurn> = {};
+        const result = { added: 0, upgraded: 0, skipped: backup.entries.length - entries.size };
+        for (const [key, record] of entries) {
+          const stored = storedTurns.get(key);
+          const previous = stored && contributionOf(stored);
+          const contribution = contributionOf(record);
+          if (previous && (!previous.estimated || contribution.estimated)) {
+            result.skipped++;
+            continue;
+          }
+          if (previous && !Number.isSafeInteger(previous.tokens)) {
+            throw new Error('Gemini usage backup cannot correct an invalid stored token count');
+          }
+
+          if (stored) {
+            result.upgraded++;
+            // Corrections to a compacted turn must leave it out of live aggregates.
+            changes[key] = 'turn' in stored && 'turn' in record ? officialReplacement(record) : contribution;
+          } else {
+            result.added++;
+            changes[key] = record;
+          }
+          const difference = contributionDifference(contribution, previous);
+          tokensDelta += BigInt(difference.tokens);
+          costUsdDelta += difference.costUsd;
+          trackingSince = Math.min(trackingSince ?? contribution.timestamp, contribution.timestamp);
+        }
+
+        if (result.added || result.upgraded) {
+          // A later official correction can move the timestamp of the earliest retained turn.
+          if (backup.trackingSince != null) {
+            trackingSince = Math.min(trackingSince ?? backup.trackingSince, backup.trackingSince);
+          }
+          const costUsd = current.allTimeCostUsd + costUsdDelta;
+          // Previously rounded additions and corrections can leave a tiny negative residue.
+          const roundingTolerance = Number.EPSILON * (storedTurns.size + entries.size) *
+            Math.max(current.allTimeCostUsd, Math.abs(costUsdDelta));
+          if (!Number.isSafeInteger(current.allTimeTokens) || !Number.isFinite(costUsd) || costUsd < -roundingTolerance) {
+            throw new Error('Gemini usage backup would produce invalid all-time totals');
+          }
+          const totals: AllTimeUsage = {
+            allTimeTokens: Number(BigInt(current.allTimeTokens) + tokensDelta),
+            allTimeCostUsd: Math.max(0, costUsd),
+            trackingSince,
+          };
+          if (!allTimeSchema.safeParse(totals).success) {
+            throw new Error('Gemini usage backup would produce invalid all-time totals');
+          }
+          await area.set({ ...changes, [allTimeKey]: totals });
+        }
+        return result;
+      });
+    },
     readQuota,
     saveQuota(account: string, observedAt: number, quota: CapturedQuota, now?: number): Promise<void> {
       if (quota === null) return Promise.resolve();
@@ -283,7 +415,7 @@ export function createUsageLog(area: StorageArea, requestAllTimeInitialization?:
       if (events.length === 0) return initializeAllTime();
       const entries = new Map<string, UsageEvent>();
       for (const event of events) {
-        const key = `${logPrefix}${event.conversationId}:${event.turn.turnId}`;
+        const key = turnStorageKey(event);
         const previous = entries.get(key);
         if (!previous) entries.set(key, event);
         else if (previous.turn.estimated && !event.turn.estimated) entries.set(key, officialReplacement(event));

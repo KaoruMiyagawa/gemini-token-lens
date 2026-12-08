@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { ArcGauge } from './components/ArcGauge';
+import { BackupControls } from './components/BackupControls';
 import { BurnChart } from './components/BurnChart';
 import { GeminiCat, type CatAction } from './components/GeminiCat';
 import { PlanPopover } from './components/PlanPopover';
@@ -20,6 +21,7 @@ import {
   getErrorGuidance,
   type ContextSeverity,
 } from './format';
+import { messages, resolveWidgetLanguage, type LanguagePreference } from './i18n';
 import { LIQUID_LENS_MAP_URI } from './liquidGlassFilter';
 import {
   applyPlanUpdate,
@@ -41,6 +43,7 @@ interface UserPrefs {
   autoRoam: boolean;
   warnPct: number;
   dangerPct: number;
+  lang: LanguagePreference;
 }
 
 const POS_STORAGE_KEY = 'gtl-dock-pos-v2';
@@ -48,7 +51,7 @@ const PREFS_STORAGE_KEY = 'gtl-prefs-v2';
 const LIMIT_OVERRIDE_STORAGE_KEY = 'gtl-limit-override-v1';
 
 const DEFAULT_POS: DockPosition = { mode: 'sill', offsetX: -12 };
-const DEFAULT_PREFS: UserPrefs = { autoRoam: true, warnPct: 75, dangerPct: 90 };
+const DEFAULT_PREFS: UserPrefs = { autoRoam: true, warnPct: 75, dangerPct: 90, lang: 'auto' };
 
 function loadLimitOverride(): number | null {
   try {
@@ -92,6 +95,7 @@ function loadPrefs(): UserPrefs {
     const parsed = JSON.parse(raw) as Partial<UserPrefs>;
     return {
       autoRoam: typeof parsed.autoRoam === 'boolean' ? parsed.autoRoam : true,
+      lang: parsed.lang === 'zh' || parsed.lang === 'en' ? parsed.lang : 'auto',
       warnPct:
         typeof parsed.warnPct === 'number' &&
         parsed.warnPct >= 40 &&
@@ -185,6 +189,9 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   // Pet state machine
   const [dockPos, setDockPos] = useState<DockPosition>(() => loadDockPos());
   const [prefs, setPrefs] = useState<UserPrefs>(() => loadPrefs());
+  const [browserLocale, setBrowserLocale] = useState(() => globalThis.navigator?.language);
+  const lang = resolveWidgetLanguage(prefs.lang, browserLocale);
+  const copy = messages[lang];
   const [isDragging, setIsDragging] = useState(false);
   const [isHoveringPet, setIsHoveringPet] = useState(false);
   const [catAction, setCatAction] = useState<CatAction>('stand');
@@ -203,12 +210,15 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const catTriggerRef = useRef<HTMLButtonElement | null>(null);
   const didDragRef = useRef(false);
   const dockPosRef = useRef(dockPos);
   dockPosRef.current = dockPos;
 
   const isOpen = pinnedOpen || hoverOpen;
-  const isError = snapshot.status.state === 'error';
+  const captureError = snapshot.status.state === 'error' ? snapshot.status : null;
+  const errorGuidance = captureError ? getErrorGuidance(captureError, lang) : null;
+  const isError = captureError !== null;
   const hasQuota =
     snapshot.quota?.window5h != null || snapshot.quota?.weekly != null;
   const isActivePet =
@@ -398,6 +408,12 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   }, [prefs]);
 
   useEffect(() => {
+    const syncLanguage = () => setBrowserLocale(window.navigator.language);
+    window.addEventListener('languagechange', syncLanguage);
+    return () => window.removeEventListener('languagechange', syncLanguage);
+  }, []);
+
+  useEffect(() => {
     try {
       if (
         localLimitOverride !== null &&
@@ -449,6 +465,9 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (cardRef.current?.contains(shadowRoot.activeElement)) {
+          catTriggerRef.current?.focus();
+        }
         setPinnedOpen(false);
         setHoverOpen(false);
         setPlanOpen(false);
@@ -733,11 +752,11 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     overallSeverity === 'normal' || isError
       ? null
       : contextPct !== null && contextPct >= prefs.warnPct
-        ? `上下文已达 ${Math.round(contextPct)}%，建议适时新开会话`
+        ? copy.warnContext(Math.round(contextPct))
         : q5hPct !== null && q5hPct >= prefs.warnPct
-          ? `5小时限额已用 ${Math.round(q5hPct)}%，注意控制节奏`
+          ? copy.warn5h(Math.round(q5hPct))
           : q7dPct !== null && q7dPct >= prefs.warnPct
-            ? `周限额已用 ${Math.round(q7dPct)}%，已接近预警线`
+            ? copy.warnWeekly(Math.round(q7dPct))
             : null;
 
   const remainingTokens =
@@ -752,12 +771,12 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     lastTurn && turnTotal > 0 ? lastTurn.thinkingTokens / turnTotal : null;
   const thinkingDiag =
     thinkingShare === null
-      ? '等待本轮数据'
+      ? copy.waitingTurn
       : thinkingShare >= 0.35
-        ? '深度思考偏高'
+        ? copy.highThinking
         : thinkingShare >= 0.15
-          ? '思考占比适中'
-          : '轻量直接回答';
+          ? copy.mediumThinking
+          : copy.lowThinking;
 
   const barScale =
     turnTotal === 0
@@ -778,7 +797,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
     ? [
         {
           key: 'input',
-          label: 'Input',
+          label: copy.input,
           tokens: lastTurn.inputTokens,
           share: lastTurn.inputTokens / denom,
           widthPct: (lastTurn.inputTokens / denom) * barScale,
@@ -786,7 +805,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
         },
         {
           key: 'thinking',
-          label: 'Thinking',
+          label: copy.thinking,
           tokens: lastTurn.thinkingTokens,
           share: lastTurn.thinkingTokens / denom,
           widthPct: (lastTurn.thinkingTokens / denom) * barScale,
@@ -794,7 +813,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
         },
         {
           key: 'output',
-          label: 'Output',
+          label: copy.output,
           tokens: lastTurn.outputTokens,
           share: lastTurn.outputTokens / denom,
           widthPct: (lastTurn.outputTokens / denom) * barScale,
@@ -834,23 +853,22 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
   const hasQuotaDelta = weeklyDelta !== null || window5hDelta !== null;
   const syncAgeText =
     typeof observedAt === 'number' && Number.isFinite(observedAt)
-      ? formatSyncAge(observedAt, nowTick)
+      ? formatSyncAge(observedAt, nowTick, lang)
       : null;
 
   const quotaAriaParts: string[] = [];
   if (q5hPct !== null) quotaAriaParts.push(`5h ${Math.round(q5hPct)}%`);
-  if (q7dPct !== null) quotaAriaParts.push(`周 ${Math.round(q7dPct)}%`);
-
-  const catAriaLabel =
-    snapshot.status.state === 'error'
-      ? `Gemini 小猫 · 采集异常 ${snapshot.status.code}`
+  if (q7dPct !== null) quotaAriaParts.push(`${copy.weekly} ${Math.round(q7dPct)}%`);
+  const catStatus =
+    captureError
+      ? copy.catError(captureError.code)
       : todayTokens > 0
-        ? `Gemini 小猫 · 今日 ${formatTokens(todayTokens)} tokens，点击展开，按住可拖动`
+        ? copy.catToday(formatTokens(todayTokens))
         : quotaAriaParts.length > 0
-          ? `Gemini 小猫 · 官方限额 ${quotaAriaParts.join(' · ')}，点击展开，按住可拖动`
+          ? copy.catQuota(quotaAriaParts.join(' · '))
           : allTimeTokens > 0
-            ? `Gemini 小猫 · 累计 ${formatTokens(allTimeTokens)} tokens，点击展开，按住可拖动`
-            : 'Gemini 小猫 · 等待采集，点击展开，按住可拖动';
+            ? copy.catTotal(formatTokens(allTimeTokens))
+            : copy.awaitingData;
 
   const anchorStyle: React.CSSProperties =
     dockPos.mode === 'floating'
@@ -858,7 +876,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
       : { transform: `translateX(${dockPos.offsetX}px)` };
 
   return (
-    <div ref={rootRef} className="gtl-root" data-theme={theme}>
+    <div ref={rootRef} className="gtl-root" data-theme={theme} lang={lang}>
       {/* Optical Refraction Filter for Chrome 126+ Liquid Glass */}
       <svg className="gtl-svg-defs" aria-hidden="true">
         <defs>
@@ -913,6 +931,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
           data-placement={openBelow ? 'below' : 'above'}
           data-align={alignLeft ? 'left' : 'right'}
           aria-hidden={!isOpen || isDragging}
+          inert={!isOpen || isDragging}
         >
           <div
             ref={cardRef}
@@ -926,256 +945,270 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
             }
             onMouseMove={handleCardMouseMove}
           >
-            {snapshot.status.state === 'error' ? (
-              (() => {
-                const guidance = getErrorGuidance(snapshot.status);
-                return (
-                  <div className="gtl-error-panel" role="alert">
-                    <div className="gtl-error-head">
-                      <span className="gtl-error-title">
-                        <span className="gtl-dot" data-state="error" />
-                        <span>{guidance.title}</span>
-                      </span>
-                      <span className="gtl-error-code">
-                        {snapshot.status.code}
-                      </span>
-                    </div>
-                    <div className="gtl-error-hint">{guidance.hint}</div>
-                    <div className="gtl-error-raw">
-                      {snapshot.status.message}
-                    </div>
-                  </div>
-                );
-              })()
-            ) : (
-              <>
-                {/* Top Bar: Quota-Only Compact Header OR Full Scope Switcher */}
-                <div className="gtl-top-bar">
-                  {isQuotaOnlyMode ? (
-                    <span className="gtl-quota-header">
-                      <span className="gtl-dot" data-state="live" />
-                      <span>官方限额实时同步</span>
-                    </span>
-                  ) : (
-                    <div
-                      className="gtl-scope-pill"
-                      role="tablist"
-                      aria-label="统计周期切换"
-                    >
-                      <span
-                        className="gtl-scope-thumb"
-                        aria-hidden="true"
-                        style={{ transform: `translateX(${scopeIndex * 100}%)` }}
-                      />
-                      {(
-                        [
-                          ['day', '今日'],
-                          ['month', '本月'],
-                          ['total', '总计'],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <button
-                          key={key}
-                          type="button"
-                          role="tab"
-                          aria-selected={scope === key}
-                          className="gtl-scope-btn"
-                          data-active={scope === key}
-                          onClick={() => {
-                            setPinnedOpen(true);
-                            setScope(key);
-                          }}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="gtl-top-actions">
-                    {!isQuotaOnlyMode ? (
-                      <button
-                        type="button"
-                        className="gtl-limit-btn"
-                        data-severity={contextSeverity}
-                        aria-expanded={planOpen}
-                        onClick={() => {
-                          setPinnedOpen(true);
-                          setPrefsOpen(false);
-                          setPlanOpen((v) => !v);
-                        }}
-                      >
-                        {effectiveLimit
-                          ? `${formatTokens(effectiveLimit)} ▾`
-                          : '上限 ▾'}
-                      </button>
-                    ) : null}
-
-                    {supportsRefresh ? (
-                      <button
-                        type="button"
-                        className="gtl-refresh-btn"
-                        data-state={refreshState}
-                        disabled={refreshState !== 'idle'}
-                        aria-label="刷新官方额度"
-                        title={
-                          refreshState === 'loading'
-                            ? '正在刷新官方额度...'
-                            : refreshState === 'done'
-                              ? '官方额度已同步'
-                              : refreshState === 'cooldown'
-                                ? '刚刷新过，请稍候再试'
-                                : '立即刷新官方额度'
-                        }
-                        onClick={handleRefreshQuota}
-                      >
-                        {refreshState === 'done' ? (
-                          <svg
-                            className="gtl-refresh-icon"
-                            viewBox="0 0 16 16"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M3.5 8.5 6.5 11.5 12.5 4.8" />
-                          </svg>
-                        ) : (
-                          <svg
-                            className="gtl-refresh-icon"
-                            viewBox="0 0 16 16"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.6"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.73" />
-                            <path d="M13.5 2.8v2.7h-2.7" />
-                          </svg>
-                        )}
-                      </button>
-                    ) : null}
-
+            {/* Top Bar: Quota-Only Compact Header OR Full Scope Switcher */}
+            <div className="gtl-top-bar">
+              {isError ? null : isQuotaOnlyMode ? (
+                <span className="gtl-quota-header">
+                  <span className="gtl-dot" data-state="live" />
+                  <span>{copy.liveQuota}</span>
+                </span>
+              ) : (
+                <div
+                  className="gtl-scope-pill"
+                  role="tablist"
+                  aria-label={copy.scope}
+                >
+                  <span
+                    className="gtl-scope-thumb"
+                    aria-hidden="true"
+                    style={{ transform: `translateX(${scopeIndex * 100}%)` }}
+                  />
+                  {(['day', 'month', 'total'] as const).map((key) => (
                     <button
+                      key={key}
                       type="button"
-                      className="gtl-icon-btn"
-                      aria-label="偏好设置与预警阈值"
-                      aria-expanded={prefsOpen}
+                      role="tab"
+                      aria-selected={scope === key}
+                      className="gtl-scope-btn"
+                      data-active={scope === key}
                       onClick={() => {
                         setPinnedOpen(true);
-                        setPlanOpen(false);
-                        setPrefsOpen((v) => !v);
+                        setScope(key);
                       }}
-                      title="偏好设置 · 小猫漫步 · 预警阈值"
                     >
-                      ⚙
+                      {copy[key]}
                     </button>
-                  </div>
+                  ))}
                 </div>
+              )}
 
-                {/* Top Popover Slot (outside scrollable body so ⚙ / 上限 ▾ always appear in view) */}
-                {(!isQuotaOnlyMode && planOpen) || prefsOpen ? (
-                  <div className="gtl-top-popover-slot">
-                    {!isQuotaOnlyMode && planOpen ? (
-                      <PlanPopover
-                        currentLimit={effectiveLimit}
-                        currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
-                        onSelectPlan={handlePlanSelect}
-                        onClose={() => setPlanOpen(false)}
-                      />
-                    ) : null}
-
-                    {prefsOpen ? (
-                      <div className="gtl-prefs-drawer" role="region" aria-label="微件偏好设置">
-                        <div className="gtl-pref-row">
-                          <span>小猫自主漫步玩耍</span>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={prefs.autoRoam}
-                            className="gtl-switch"
-                            onClick={() =>
-                              setPrefs((p) => ({ ...p, autoRoam: !p.autoRoam }))
-                            }
-                          />
-                        </div>
-
-                        <div className="gtl-slider-row">
-                          <div className="gtl-slider-head">
-                            <span>琥珀预警线</span>
-                            <span className="gtl-rate-val">{prefs.warnPct}%</span>
-                          </div>
-                          <input
-                            className="gtl-slider"
-                            type="range"
-                            min={50}
-                            max={85}
-                            step={5}
-                            value={prefs.warnPct}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              setPrefs((p) => ({
-                                ...p,
-                                warnPct: v,
-                                dangerPct: Math.max(p.dangerPct, v + 5),
-                              }));
-                            }}
-                          />
-                        </div>
-
-                        <div className="gtl-slider-row">
-                          <div className="gtl-slider-head">
-                            <span>警示红线</span>
-                            <span className="gtl-rate-val">{prefs.dangerPct}%</span>
-                          </div>
-                          <input
-                            className="gtl-slider"
-                            type="range"
-                            min={65}
-                            max={95}
-                            step={5}
-                            value={prefs.dangerPct}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              setPrefs((p) => ({
-                                ...p,
-                                dangerPct: v,
-                                warnPct: Math.min(p.warnPct, v - 5),
-                              }));
-                            }}
-                          />
-                        </div>
-
-                        {dockPos.mode === 'floating' ? (
-                          <button
-                            type="button"
-                            className="gtl-reset-pos-btn"
-                            onClick={() => setDockPos(DEFAULT_POS)}
-                          >
-                            让小猫跳回聊天栏
-                          </button>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
+              <div className="gtl-top-actions">
+                {!isQuotaOnlyMode && !isError ? (
+                  <button
+                    type="button"
+                    className="gtl-limit-btn"
+                    aria-label={
+                      effectiveLimit
+                        ? `${copy.contextPlan} · ${formatTokens(effectiveLimit)}`
+                        : copy.contextPlan
+                    }
+                    data-severity={contextSeverity}
+                    aria-expanded={planOpen}
+                    onClick={() => {
+                      setPinnedOpen(true);
+                      setPrefsOpen(false);
+                      setPlanOpen((v) => !v);
+                    }}
+                  >
+                    {effectiveLimit
+                      ? `${formatTokens(effectiveLimit)} ▾`
+                      : `${copy.limit} ▾`}
+                  </button>
                 ) : null}
 
-                {/* Scrollable Body (keeps top bar pinned and prevents viewport clipping) */}
-                <div className="gtl-card-body">
-                  {/* Threshold Alert Banner */}
-                  {alertMessage ? (
-                    <div
-                      className="gtl-alert-strip"
-                      data-severity={overallSeverity}
-                      role="status"
+                {supportsRefresh && !isError ? (
+                  <button
+                    type="button"
+                    className="gtl-refresh-btn"
+                    data-state={refreshState}
+                    disabled={refreshState !== 'idle'}
+                    aria-label={copy.refreshQuota}
+                    title={
+                      refreshState === 'loading'
+                        ? copy.refreshingQuota
+                        : refreshState === 'done'
+                          ? copy.refreshedQuota
+                          : refreshState === 'cooldown'
+                            ? copy.refreshCooldown
+                            : copy.refreshNow
+                    }
+                    onClick={handleRefreshQuota}
+                  >
+                    {refreshState === 'done' ? (
+                      <svg
+                        className="gtl-refresh-icon"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M3.5 8.5 6.5 11.5 12.5 4.8" />
+                      </svg>
+                    ) : (
+                      <svg
+                        className="gtl-refresh-icon"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.73" />
+                        <path d="M13.5 2.8v2.7h-2.7" />
+                      </svg>
+                    )}
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  className="gtl-icon-btn"
+                  aria-label={copy.settings}
+                  aria-expanded={prefsOpen}
+                  onClick={() => {
+                    setPinnedOpen(true);
+                    setPlanOpen(false);
+                    setPrefsOpen((v) => !v);
+                  }}
+                  title={copy.settings}
+                >
+                  ⚙
+                </button>
+              </div>
+            </div>
+
+            {/* Top Popover Slot (outside scrollable body so ⚙ / 上限 ▾ always appear in view) */}
+            <div
+              className="gtl-top-popover-slot"
+              hidden={!(prefsOpen || (!isQuotaOnlyMode && !isError && planOpen))}
+            >
+              {!isQuotaOnlyMode && !isError && planOpen ? (
+                <PlanPopover
+                  lang={lang}
+                  currentLimit={effectiveLimit}
+                  currentMonthlyUsd={snapshot.subscriptionMonthlyUsd}
+                  onSelectPlan={handlePlanSelect}
+                  onClose={() => setPlanOpen(false)}
+                />
+              ) : null}
+
+              <div hidden={!prefsOpen}>
+                <div className="gtl-prefs-drawer" role="region" aria-label={copy.settings}>
+                  <label className="gtl-pref-row">
+                    <span>{copy.language}</span>
+                    <select
+                      className="gtl-pref-select"
+                      value={prefs.lang}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (value === 'auto' || value === 'zh' || value === 'en') {
+                          setPrefs((p) => ({ ...p, lang: value }));
+                        }
+                      }}
                     >
-                      <span>{alertMessage}</span>
+                      <option value="auto">{copy.auto}</option>
+                      <option value="zh" lang="zh">中文</option>
+                      <option value="en" lang="en">English</option>
+                    </select>
+                  </label>
+                  <div className="gtl-pref-row">
+                    <span>{copy.autoRoam}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label={copy.autoRoam}
+                      aria-checked={prefs.autoRoam}
+                      className="gtl-switch"
+                      onClick={() =>
+                        setPrefs((p) => ({ ...p, autoRoam: !p.autoRoam }))
+                      }
+                    />
+                  </div>
+
+                  <div className="gtl-slider-row">
+                    <div className="gtl-slider-head">
+                      <span>{copy.warnThreshold}</span>
+                      <span className="gtl-rate-val">{prefs.warnPct}%</span>
                     </div>
+                    <input
+                      className="gtl-slider"
+                      type="range"
+                      aria-label={copy.warnThreshold}
+                      min={50}
+                      max={85}
+                      step={5}
+                      value={prefs.warnPct}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setPrefs((p) => ({
+                          ...p,
+                          warnPct: v,
+                          dangerPct: Math.max(p.dangerPct, v + 5),
+                        }));
+                      }}
+                    />
+                  </div>
+
+                  <div className="gtl-slider-row">
+                    <div className="gtl-slider-head">
+                      <span>{copy.dangerThreshold}</span>
+                      <span className="gtl-rate-val">{prefs.dangerPct}%</span>
+                    </div>
+                    <input
+                      className="gtl-slider"
+                      type="range"
+                      aria-label={copy.dangerThreshold}
+                      min={65}
+                      max={95}
+                      step={5}
+                      value={prefs.dangerPct}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setPrefs((p) => ({
+                          ...p,
+                          dangerPct: v,
+                          warnPct: Math.min(p.warnPct, v - 5),
+                        }));
+                      }}
+                    />
+                  </div>
+
+                  {dockPos.mode === 'floating' ? (
+                    <button
+                      type="button"
+                      className="gtl-pref-action"
+                      onClick={() => setDockPos(DEFAULT_POS)}
+                    >
+                      {copy.resetPosition}
+                    </button>
                   ) : null}
+                  <BackupControls store={store} lang={lang} />
+                </div>
+              </div>
+            </div>
+
+            {/* Scrollable Body (keeps top bar pinned and prevents viewport clipping) */}
+            {captureError && errorGuidance ? (
+              <div className="gtl-card-body">
+                <div className="gtl-error-panel" role="alert">
+                  <div className="gtl-error-head">
+                    <span className="gtl-error-title">
+                      <span className="gtl-dot" data-state="error" />
+                      <span>{errorGuidance.title}</span>
+                    </span>
+                    <span className="gtl-error-code">{captureError.code}</span>
+                  </div>
+                  <div className="gtl-error-hint">{errorGuidance.hint}</div>
+                  <div className="gtl-error-raw">{captureError.message}</div>
+                </div>
+              </div>
+            ) : (
+              <div className="gtl-card-body">
+                {/* Threshold Alert Banner */}
+                {alertMessage ? (
+                  <div
+                    className="gtl-alert-strip"
+                    data-severity={overallSeverity}
+                    role="status"
+                  >
+                    <span>{alertMessage}</span>
+                  </div>
+                ) : null}
 
                 {/* Centered Optical Hero (hidden in Quota-Only Mode) */}
                 {!isQuotaOnlyMode ? (
@@ -1187,10 +1220,10 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                       />
                       <span>
                         {scope === 'day'
-                          ? '近 24 小时累计'
+                          ? copy.last24h
                           : scope === 'month'
-                            ? '本月累计'
-                            : '历史累计'}
+                            ? copy.thisMonth
+                            : copy.allTime}
                       </span>
                     </div>
 
@@ -1202,7 +1235,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               ? formatTokens(animatedTodayTokens)
                               : '0'}
                           </span>
-                          <span className="gtl-hero-unit">tokens</span>
+                          <span className="gtl-hero-unit">{copy.tokens}</span>
                         </div>
                         <div className="gtl-hero-usd">
                           {todayUsd > 0 ? (
@@ -1211,7 +1244,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               <span className="gtl-dot-sep">·</span>
                             </>
                           ) : null}
-                          <span>近7日 {formatTokens(animated7dTokens)}</span>
+                          <span>{copy.last7d(formatTokens(animated7dTokens))}</span>
                         </div>
                       </>
                     ) : scope === 'month' ? (
@@ -1222,7 +1255,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               ? formatTokens(animatedMonthTokens)
                               : '0'}
                           </span>
-                          <span className="gtl-hero-unit">tokens</span>
+                          <span className="gtl-hero-unit">{copy.tokens}</span>
                         </div>
                         <div className="gtl-hero-usd">
                           {snapshot.monthToDateCostUsd > 0 ? (
@@ -1231,7 +1264,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               <span className="gtl-dot-sep">·</span>
                             </>
                           ) : null}
-                          <span>近7日 {formatTokens(animated7dTokens)}</span>
+                          <span>{copy.last7d(formatTokens(animated7dTokens))}</span>
                         </div>
                       </>
                     ) : (
@@ -1242,16 +1275,16 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                               ? formatTokens(animatedAllTimeTokens)
                               : '0'}
                           </span>
-                          <span className="gtl-hero-unit">tokens</span>
+                          <span className="gtl-hero-unit">{copy.tokens}</span>
                         </div>
                         <div className="gtl-hero-usd">
                           {typeof snapshot.trackingSince === 'number' &&
                           Number.isFinite(snapshot.trackingSince) ? (
                             <span>
-                              {formatTrackingSince(snapshot.trackingSince)}
+                              {formatTrackingSince(snapshot.trackingSince, lang)}
                             </span>
                           ) : allTimeCostUsd <= 0 ? (
-                            <span>跨周期累计</span>
+                            <span>{copy.acrossWindows}</span>
                           ) : null}
                           {typeof snapshot.trackingSince === 'number' &&
                           Number.isFinite(snapshot.trackingSince) &&
@@ -1299,7 +1332,8 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                 {/* Side-by-Side Clear Glass Arc Gauges */}
                 <div className="gtl-arcs-grid" data-hero={isQuotaOnlyMode}>
                   <ArcGauge
-                    title="5小时限额"
+                    lang={lang}
+                    title={copy.quota5h}
                     windowHours={5}
                     quota={snapshot.quota?.window5h}
                     rolling={snapshot.rolling5h}
@@ -1307,7 +1341,8 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                     dangerThreshold={prefs.dangerPct}
                   />
                   <ArcGauge
-                    title="周限额"
+                    lang={lang}
+                    title={copy.quotaWeekly}
                     windowHours={168}
                     quota={snapshot.quota?.weekly}
                     rolling={snapshot.rolling7d}
@@ -1321,10 +1356,10 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                   <div className="gtl-quota-meta-row">
                     {hasQuotaDelta ? (
                       <span className="gtl-quota-delta">
-                        上轮实测消耗
+                        {copy.measuredUse}
                         {weeklyDelta !== null ? (
                           <>
-                            {' · '}周{' '}
+                            {' · '}{copy.weekly}{' '}
                             <strong>{formatQuotaDeltaPct(weeklyDelta)}</strong>
                           </>
                         ) : null}
@@ -1344,12 +1379,12 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
 
                 {isQuotaOnlyMode ? (
                   <div className="gtl-quota-footnote">
-                    当前网页端未下发单轮 Token 明细，已自动切换为官方限额模式
+                    {copy.quotaOnlyNote}
                   </div>
                 ) : (
                   <>
                     {/* One-Click Spring Detailed Drawer */}
-                    <div className="gtl-detail-collapse" data-open={detailOpen}>
+                    <div className="gtl-detail-collapse" data-open={detailOpen} inert={!detailOpen}>
                       <div className="gtl-detail-inner">
                         <div className="gtl-detail-block">
                           {lastTurn ? (
@@ -1375,22 +1410,22 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
 
                           <div className="gtl-diag-grid">
                             <div className="gtl-diag-cell">
-                              <span className="gtl-diag-label">按本轮估算余量</span>
+                              <span className="gtl-diag-label">{copy.estimatedTurns}</span>
                               <span className="gtl-diag-val">
                                 {estRemainingTurns !== null
                                   ? estRemainingTurns === 0
-                                    ? '已近上限'
-                                    : `约 ${estRemainingTurns} 轮`
+                                    ? copy.nearLimit
+                                    : copy.turnsLeft(estRemainingTurns)
                                   : '—'}
                               </span>
                               <span className="gtl-diag-sub">
                                 {effectiveLimit
-                                  ? `剩余 ${formatTokens(remainingTokens)}`
-                                  : '未设置上限'}
+                                  ? copy.tokensLeft(formatTokens(remainingTokens))
+                                  : copy.noLimit}
                               </span>
                             </div>
                             <div className="gtl-diag-cell">
-                              <span className="gtl-diag-label">Thinking 占比</span>
+                              <span className="gtl-diag-label">{copy.thinkingShare}</span>
                               <span className="gtl-diag-val">
                                 {thinkingShare !== null
                                   ? formatPercent(thinkingShare)
@@ -1401,7 +1436,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                           </div>
 
                           <div className="gtl-rate-strip">
-                            <span className="gtl-rate-label">5h 平均速率</span>
+                            <span className="gtl-rate-label">{copy.averageRate}</span>
                             <span className="gtl-rate-val">
                               {formatTokens(rate5hTokensPerHr)}/h ·{' '}
                               {formatUsd(rate5hUsdPerHr)}/h
@@ -1409,6 +1444,7 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                           </div>
 
                           <BurnChart
+                            lang={lang}
                             rolling5h={snapshot.rolling5h}
                             rolling7d={snapshot.rolling7d}
                           />
@@ -1425,32 +1461,32 @@ export function WidgetApp({ store, shadowRoot }: WidgetAppProps) {
                         setDetailOpen((v) => !v);
                       }}
                     >
-                      <span>{detailOpen ? '收起详细' : '详细速率与诊断'}</span>
+                      <span>{detailOpen ? copy.hideDetails : copy.showDetails}</span>
                       <span aria-hidden="true">{detailOpen ? '▴' : '▾'}</span>
                     </button>
 
                     {hasEstimatedData ? (
                       <div className="gtl-est-note">
-                        Token 为可见文本估算 · 限额为官方实时同步
+                        {copy.estimateNote}
                       </div>
                     ) : null}
                   </>
                 )}
-                </div>
-              </>
+              </div>
             )}
           </div>
         </div>
 
         {/* Cat-Only Trigger: Living, Walking, Draggable Purple Gemini Pixel Cat */}
         <button
+          ref={catTriggerRef}
           type="button"
           className="gtl-cat-trigger"
           data-open={isOpen}
           data-dragging={isDragging}
           aria-expanded={isOpen}
-          aria-label={catAriaLabel}
-          title="点击展开面板 · 按住拎起小猫拖拽"
+          aria-label={`${copy.catName} · ${catStatus} · ${copy.catHelp}`}
+          title={copy.catHelp}
           onPointerDown={handleCatPointerDown}
           onClick={handleCatClick}
         >

@@ -5,6 +5,7 @@ import {
   formatTokens,
   formatUsd,
 } from '../format';
+import { messages, type WidgetLanguage } from '../i18n';
 
 interface ArcGaugeProps {
   title: string;
@@ -16,15 +17,16 @@ interface ArcGaugeProps {
   interactive?: boolean;
   selected?: boolean;
   onClick?: () => void;
+  lang?: WidgetLanguage;
 }
 
 /**
  * Computes elapsed fraction [0, 1] of the current rolling window from resetAt.
  * Used to render a CodexBar-inspired pace marker along the arc.
  */
-function computeElapsedRatio(resetAt: number, windowHours: 5 | 168): number | null {
+function computeElapsedRatio(resetAt: number, windowHours: 5 | 168, now: number): number | null {
   const windowMs = windowHours * 3_600_000;
-  const remaining = resetAt - Date.now();
+  const remaining = resetAt - now;
   if (!Number.isFinite(remaining)) return null;
   const elapsed = windowMs - remaining;
   if (elapsed < 0 || elapsed > windowMs) return null;
@@ -41,8 +43,11 @@ export function ArcGauge({
   interactive = false,
   selected = false,
   onClick,
+  lang = 'zh',
 }: ArcGaugeProps) {
   const [hovered, setHovered] = useState(false);
+  const copy = messages[lang];
+  const now = Date.now();
 
   const hasQuota = quota !== undefined && Number.isFinite(quota.percentUsed);
   const pct = hasQuota ? Math.max(0, Math.min(100, quota.percentUsed)) : 0;
@@ -54,7 +59,7 @@ export function ArcGauge({
         : 'normal'
     : 'normal';
   const elapsedRatio = hasQuota
-    ? computeElapsedRatio(quota.resetAt, windowHours)
+    ? computeElapsedRatio(quota.resetAt, windowHours, now)
     : null;
 
   // 240-degree open arc geometry (from 150deg to 390deg)
@@ -90,14 +95,14 @@ export function ArcGauge({
 
   const paceDiff =
     hasQuota && elapsedRatio !== null ? pct - elapsedRatio * 100 : null;
-  const paceLabel =
+  const pace =
     paceDiff === null
       ? null
       : paceDiff > 12
-        ? '偏快'
+        ? 'fast'
         : paceDiff < -12
-          ? '充裕'
-          : '平稳';
+          ? 'ample'
+          : 'steady';
 
   const Tag = interactive ? 'button' : 'div';
 
@@ -120,8 +125,8 @@ export function ArcGauge({
           role="img"
           aria-label={
             hasQuota
-              ? `${title} 已用 ${Math.round(pct)}%`
-              : `${title} 暂无限额读数`
+              ? copy.quotaUsed(title, Math.round(pct))
+              : copy.quotaUnavailable(title)
           }
         >
           {/* Background arc track */}
@@ -180,18 +185,20 @@ export function ArcGauge({
           </span>
         ) : hasQuota ? (
           <span className="gtl-arc-meta">
-            <span>{formatResetCountdown(quota.resetAt).replace(' 后重置', '')}</span>
-            {paceLabel ? (
+            <span title={formatResetCountdown(quota.resetAt, now, lang)}>
+              {formatResetCountdown(quota.resetAt, now, lang, true)}
+            </span>
+            {pace ? (
               <>
                 <span className="gtl-dot-sep">·</span>
-                <span className="gtl-pace-tag" data-pace={paceLabel}>
-                  {paceLabel}
+                <span className="gtl-pace-tag" data-pace={pace}>
+                  {copy[pace]}
                 </span>
               </>
             ) : null}
           </span>
         ) : (
-          <span className="gtl-arc-meta">暂无限额</span>
+          <span className="gtl-arc-meta">{copy.noQuota}</span>
         )}
       </div>
     </Tag>

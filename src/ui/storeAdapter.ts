@@ -2,10 +2,9 @@ import { useEffect, useState } from 'react';
 import type { WidgetSnapshot } from '../contracts/usage';
 import type { WidgetStore } from '../core/widgetStore';
 
-export interface PushWidgetStore {
+export interface PushWidgetStore extends Pick<WidgetStore, 'refreshQuota' | 'exportBackup' | 'importBackup'> {
   subscribe: (cb: (s: WidgetSnapshot) => void) => () => void;
   setPlan: (limit: number, monthlyUsd: number) => void;
-  refreshQuota?: () => Promise<void>;
 }
 
 export type MountWidgetStore = WidgetStore | PushWidgetStore;

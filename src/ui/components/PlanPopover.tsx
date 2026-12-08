@@ -1,11 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { PLAN_PRESETS } from '../format';
+import { messages, type WidgetLanguage } from '../i18n';
 
 interface PlanPopoverProps {
   currentLimit: number | null;
   currentMonthlyUsd: number | null;
   onSelectPlan: (limit: number, monthlyUsd: number) => void;
   onClose: () => void;
+  lang?: WidgetLanguage;
 }
 
 export function PlanPopover({
@@ -13,7 +15,9 @@ export function PlanPopover({
   currentMonthlyUsd,
   onSelectPlan,
   onClose,
+  lang = 'zh',
 }: PlanPopoverProps) {
+  const copy = messages[lang];
   const [limitInput, setLimitInput] = useState(
     currentLimit ? String(Math.round(currentLimit / 1000)) : '1000',
   );
@@ -32,7 +36,7 @@ export function PlanPopover({
   };
 
   return (
-    <div className="gtl-plan-drawer" role="region" aria-label="套餐上下文与月费配置">
+    <div className="gtl-plan-drawer" role="region" aria-label={copy.contextPlan}>
       <div className="gtl-preset-grid">
         {PLAN_PRESETS.map((preset) => {
           const active =
@@ -50,7 +54,7 @@ export function PlanPopover({
                 onClose();
               }}
             >
-              <span className="gtl-preset-name">{preset.label}</span>
+              <span className="gtl-preset-name">{preset.id === 'free' ? copy.free : preset.label}</span>
               <span className="gtl-preset-meta">{preset.note}</span>
             </button>
           );
@@ -59,7 +63,7 @@ export function PlanPopover({
 
       <form className="gtl-custom-plan" onSubmit={handleCustomSubmit}>
         <div className="gtl-field">
-          <label htmlFor="gtl-limit-k">上限 (K tokens)</label>
+          <label htmlFor="gtl-limit-k">{copy.limitField}</label>
           <input
             id="gtl-limit-k"
             className="gtl-input"
@@ -71,7 +75,7 @@ export function PlanPopover({
           />
         </div>
         <div className="gtl-field">
-          <label htmlFor="gtl-usd-month">月费 (USD)</label>
+          <label htmlFor="gtl-usd-month">{copy.monthlyFee}</label>
           <input
             id="gtl-usd-month"
             className="gtl-input"
@@ -83,7 +87,7 @@ export function PlanPopover({
           />
         </div>
         <button type="submit" className="gtl-apply-btn">
-          应用
+          {copy.apply}
         </button>
       </form>
     </div>

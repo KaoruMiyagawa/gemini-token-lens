@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Verify release version
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+
+          const tag = process.env.GITHUB_REF_NAME;
+          const packageVersion = JSON.parse(readFileSync('package.json', 'utf8')).version;
+          const manifestVersion = JSON.parse(readFileSync('public/manifest.json', 'utf8')).version;
+          if (
+            typeof packageVersion !== 'string' ||
+            !packageVersion ||
+            tag !== `v${packageVersion}` ||
+            packageVersion !== manifestVersion
+          ) {
+            console.error(`Release version mismatch: tag=${tag}, package.json=${packageVersion}, manifest.json=${manifestVersion}`);
+            process.exitCode = 1;
+          }
+          NODE
+      - run: npm ci
+      - run: npm exec --no -- tsc --noEmit
+      - run: npm test
+      - run: npm run build
+      - name: Package extension
+        working-directory: dist
+        run: zip -r "../gemini-token-lens-${GITHUB_REF_NAME}.zip" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extension
+          path: gemini-token-lens-${{ github.ref_name }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: extension
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "gemini-token-lens-${GITHUB_REF_NAME}.zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

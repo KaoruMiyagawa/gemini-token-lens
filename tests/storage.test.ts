@@ -16,6 +16,9 @@ function event(turnId: string, timestamp: number, conversationId = 'a'): UsageEv
   };
 }
 
+const totalsKey = 'gemini-token-lens:v1:allTime';
+const turnKey = (entry: UsageEvent) => `gemini-token-lens:v1:turn:${entry.conversationId}:${entry.turn.turnId}`;
+
 function memoryStorage() {
   const items: Record<string, unknown> = {};
   return {
@@ -210,8 +213,6 @@ describe('the storage event log', () => {
 });
 
 describe('persistent all-time usage', () => {
-  const totalsKey = 'gemini-token-lens:v1:allTime';
-  const turnKey = (entry: UsageEvent) => `gemini-token-lens:v1:turn:${entry.conversationId}:${entry.turn.turnId}`;
   const earlier = new Date(2026, 9, 1).getTime();
   const old = event('old', earlier);
   const recent = event('recent', now);
@@ -329,6 +330,162 @@ describe('persistent all-time usage', () => {
 
     expect(await firstTab.read()).toMatchObject({ allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier });
     expect(area.items[totalsKey]).toEqual({ allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier });
+  });
+});
+
+describe('usage backups', () => {
+  const schema = 'gemini-token-lens:backup:v1';
+  const earlier = new Date(2026, 9, 1).getTime();
+  const recent = event('recent', now);
+  const backupEntry = (record: UsageEvent) => ({ key: turnKey(record), record });
+
+  it('round-trips live and archived turns with the original tracking start', async () => {
+    const source = createUsageLog(memoryStorage());
+    const old = event('old', earlier);
+    await source.append([{ ...old, turn: { ...old.turn, estimated: true } }], { now: earlier });
+    await source.append([recent], { now });
+    await source.append([{ ...old, turn: { ...old.turn, timestamp: now - 1 } }], { now });
+    await source.setSubscriptionMonthlyUsd(20);
+    await source.saveQuota('0', now, { weekly: { percentUsed: 50, resetAt: now + hour } }, now);
+
+    const backup = await source.exportBackup();
+    expect(JSON.parse(backup)).toEqual({
+      schema, trackingSince: earlier,
+      entries: [
+        { key: turnKey(old), record: { tokens: 15, costUsd: 0.25, timestamp: now - 1, estimated: false } },
+        backupEntry(recent),
+      ],
+    });
+
+    const destination = createUsageLog(memoryStorage());
+    const weekly = { percentUsed: 10, resetAt: now + hour };
+    await destination.setSubscriptionMonthlyUsd(40);
+    await destination.saveQuota('0', now, { weekly }, now);
+    await expect(destination.importBackup(backup)).resolves.toEqual({ added: 2, upgraded: 0, skipped: 0 });
+    const restored = await destination.read();
+    expect(restored).toEqual({
+      events: [recent], allTimeTokens: 30, allTimeCostUsd: 0.5,
+      trackingSince: earlier, subscriptionMonthlyUsd: 40,
+    });
+    expect(aggregateMonthToDateTokens(restored.events, now)).toBe(15);
+    expect(aggregateRollingWindow(restored.events, 168, now)).toMatchObject({ totalTokens: 15 });
+    expect(await destination.readQuota('0')).toEqual({ weekly: { ...weekly, observedAt: now } });
+  });
+
+  it('deduplicates a file before merging and leaves an identical reimport unchanged', async () => {
+    const area = memoryStorage();
+    const log = createUsageLog(area);
+    const other = event('recent', now, 'b');
+    const newConversation = event('recent', now, 'c');
+    const estimate = { ...recent, turn: { ...recent.turn, estimated: true, inputTokens: 101, costUsd: 0.625 } };
+    const conflicting = { ...recent, turn: { ...recent.turn, inputTokens: 44 } };
+    const oldOfficial = event('recent', earlier, 'b');
+    await log.append([estimate, other], { now });
+    const entries = [estimate, recent, conflicting, oldOfficial, newConversation].map(backupEntry);
+    const backup = JSON.stringify({ schema, entries });
+
+    await expect(log.importBackup(backup)).resolves.toEqual({ added: 1, upgraded: 1, skipped: 3 });
+    const merged = {
+      events: [{ ...recent, turn: { ...recent.turn, estimated: false } }, other, newConversation],
+      allTimeTokens: 45, allTimeCostUsd: 0.75, trackingSince: now,
+    };
+    expect(await log.read()).toMatchObject(merged);
+
+    const duplicateBackup = JSON.stringify({ schema, entries, trackingSince: earlier - 1 });
+    await expect(log.importBackup(duplicateBackup)).resolves.toEqual({ added: 0, upgraded: 0, skipped: 5 });
+    expect(await log.read()).toMatchObject(merged);
+  });
+
+  it('corrects an archived local estimate without restoring live detail', async () => {
+    const log = createUsageLog(memoryStorage());
+    const old = event('old', earlier);
+    const official = { ...old, turn: { ...old.turn, timestamp: now } };
+    await log.append([{ ...old, turn: { ...old.turn, estimated: true, inputTokens: 90, costUsd: 1 } }], { now: earlier });
+    await log.append([recent], { now });
+
+    const backup = JSON.stringify({ schema, entries: [backupEntry(official)] });
+    await expect(log.importBackup(backup)).resolves.toEqual({ added: 0, upgraded: 1, skipped: 0 });
+    expect(await log.read()).toMatchObject({ events: [recent], allTimeTokens: 30, allTimeCostUsd: 0.5, trackingSince: earlier });
+  });
+
+  it('preserves exact token totals when additions temporarily cross the safe integer boundary', async () => {
+    const log = createUsageLog(memoryStorage());
+    const estimate = { ...recent, turn: {
+      ...recent.turn, inputTokens: Number.MAX_SAFE_INTEGER, thinkingTokens: 0, outputTokens: 0, estimated: true,
+    } };
+    await log.append([estimate], { now });
+    const added = event('added', now);
+    const addedWithSixOutputTokens = { ...added, turn: { ...added.turn, outputTokens: 6 } };
+    const official = { ...recent, turn: { ...recent.turn, inputTokens: 0, thinkingTokens: 0, outputTokens: 0 } };
+    const backup = JSON.stringify({ schema, entries: [addedWithSixOutputTokens, official].map(backupEntry) });
+
+    await expect(log.importBackup(backup)).resolves.toEqual({ added: 1, upgraded: 1, skipped: 0 });
+    expect(await log.read()).toMatchObject({ allTimeTokens: 16 });
+  });
+
+  it('updates initialized totals by the official correction difference', async () => {
+    const area = memoryStorage();
+    const estimate = { ...recent, turn: { ...recent.turn, inputTokens: 17, costUsd: 0.5, estimated: true } };
+    await area.set({
+      [turnKey(estimate)]: estimate,
+      [totalsKey]: { allTimeTokens: 100, allTimeCostUsd: 1, trackingSince: earlier },
+    });
+    const log = createUsageLog(area);
+
+    await log.importBackup(JSON.stringify({ schema, entries: [backupEntry(recent)] }));
+
+    expect(await log.read()).toMatchObject({ allTimeTokens: 90, allTimeCostUsd: 0.75, trackingSince: earlier });
+  });
+
+  it.each([
+    ['invalid JSON', '{'],
+    ['wrong schema version', JSON.stringify({ schema: 'gemini-token-lens:backup:v2', entries: [backupEntry(recent)] })],
+    ['supplied aggregate totals', JSON.stringify({ schema, entries: [backupEntry(recent)], allTimeTokens: 900 })],
+    ['tracking start after a record', JSON.stringify({ schema, entries: [backupEntry(recent)], trackingSince: now + 1 })],
+    ['missing tracking start in a nonempty file', JSON.stringify({ schema, entries: [backupEntry(recent)], trackingSince: null })],
+    ['a detail with a mismatched key', JSON.stringify({ schema, entries: [backupEntry(recent), { key: turnKey(event('other', now)), record: recent }] })],
+    ['an archived entry under a quota key', JSON.stringify({ schema, entries: [backupEntry(recent), {
+      key: quotaStorageKey('0'), record: { tokens: 15, costUsd: 0.25, timestamp: now, estimated: false },
+    }] })],
+    ['a negative archived token count', JSON.stringify({ schema, entries: [backupEntry(recent), {
+      key: turnKey(event('other', now)), record: { tokens: -1, costUsd: 0.25, timestamp: now, estimated: false },
+    }] })],
+    ['a detailed record with an unsafe token sum', JSON.stringify({ schema, entries: [backupEntry(recent),
+      backupEntry({ ...recent, turn: { ...recent.turn, turnId: 'overflow', inputTokens: Number.MAX_SAFE_INTEGER } }),
+    ] })],
+    ['merged turns whose aggregate token count overflows', JSON.stringify({ schema, entries: [backupEntry(recent), {
+      key: turnKey(event('other', now)), record: { tokens: Number.MAX_SAFE_INTEGER, costUsd: 0, timestamp: now, estimated: false },
+    }] })],
+    ['merged turns whose aggregate cost overflows', JSON.stringify({ schema, entries: ['over1', 'over2'].map(turnId => ({
+      key: turnKey(event(turnId, now)), record: { tokens: 1, costUsd: Number.MAX_VALUE, timestamp: now, estimated: false },
+    })) })],
+  ])('rejects %s before writing a valid prefix of the file', async (_label, backup) => {
+    const area = memoryStorage();
+    await expect(createUsageLog(area).importBackup(backup)).rejects.toThrow(/backup/i);
+    expect(area.items).toEqual({});
+  });
+
+  it('backfills legacy data and serializes a retried import with a concurrent append', async () => {
+    const area = memoryStorage();
+    const legacy = event('legacy', now - 2);
+    const appended = event('appended', now + 1);
+    await area.set({ [turnKey(legacy)]: legacy });
+    const log = createUsageLog(area);
+    const backup = JSON.stringify({ schema, entries: [backupEntry(recent)] });
+    const set = area.set;
+    area.set = async values => {
+      if (Object.hasOwn(values, turnKey(recent))) throw new Error('QUOTA_BYTES');
+      await set(values);
+    };
+    await expect(log.importBackup(backup)).rejects.toThrow('QUOTA_BYTES');
+    expect(area.items).toEqual({ [turnKey(legacy)]: legacy });
+    area.set = set;
+
+    const [merge] = await Promise.all([log.importBackup(backup), log.append([appended], { now: now + 1 })]);
+    expect(merge).toEqual({ added: 1, upgraded: 0, skipped: 0 });
+    expect(await log.read()).toMatchObject({
+      events: [legacy, recent, appended], allTimeTokens: 45, allTimeCostUsd: 0.75, trackingSince: now - 2,
+    });
   });
 });
 

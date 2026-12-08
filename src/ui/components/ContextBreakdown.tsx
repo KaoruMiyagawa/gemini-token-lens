@@ -6,10 +6,12 @@ import {
   formatTokens,
   getContextSeverity,
 } from '../format';
+import { messages, type WidgetLanguage } from '../i18n';
 
 interface ContextBreakdownProps {
   conversation: ConversationMetrics | null;
   effectiveLimit: number | null;
+  lang?: WidgetLanguage;
 }
 
 type SegmentKey = 'input' | 'thinking' | 'output';
@@ -26,18 +28,20 @@ interface SegmentInfo {
 export function ContextBreakdown({
   conversation,
   effectiveLimit,
+  lang = 'zh',
 }: ContextBreakdownProps) {
   const [hovered, setHovered] = useState<SegmentKey | null>(null);
+  const copy = messages[lang];
 
   if (!conversation) {
     return (
       <div className="gtl-section">
         <div className="gtl-sec-head">
-          <span className="gtl-sec-title">本轮上下文</span>
-          <span className="gtl-ratio-text">等待采集</span>
+          <span className="gtl-sec-title">{copy.turnContext}</span>
+          <span className="gtl-ratio-text">{copy.awaitingData}</span>
         </div>
         <div className="gtl-breakdown-bar" aria-hidden="true" />
-        <div className="gtl-empty-note">发送对话后将实时拆解 Input / Thinking / Output。</div>
+        <div className="gtl-empty-note">{copy.emptyContext}</div>
       </div>
     );
   }
@@ -55,7 +59,7 @@ export function ContextBreakdown({
   const segments: SegmentInfo[] = [
     {
       key: 'input',
-      label: 'Input',
+      label: copy.input,
       tokens: lastTurn.inputTokens,
       shareOfTurn: lastTurn.inputTokens / denom,
       widthPct: (lastTurn.inputTokens / denom) * barScale,
@@ -63,7 +67,7 @@ export function ContextBreakdown({
     },
     {
       key: 'thinking',
-      label: 'Thinking',
+      label: copy.thinking,
       tokens: lastTurn.thinkingTokens,
       shareOfTurn: lastTurn.thinkingTokens / denom,
       widthPct: (lastTurn.thinkingTokens / denom) * barScale,
@@ -71,7 +75,7 @@ export function ContextBreakdown({
     },
     {
       key: 'output',
-      label: 'Output',
+      label: copy.output,
       tokens: lastTurn.outputTokens,
       shareOfTurn: lastTurn.outputTokens / denom,
       widthPct: (lastTurn.outputTokens / denom) * barScale,
@@ -80,12 +84,15 @@ export function ContextBreakdown({
   ];
 
   const activeSegment = segments.find((s) => s.key === hovered) ?? null;
+  const segmentSummary = segments
+    .map((segment) => `${segment.label} ${formatExactTokens(segment.tokens)}`)
+    .join(', ');
 
   return (
     <div className="gtl-section" data-severity={severity}>
       <div className="gtl-sec-head">
         <span className="gtl-sec-title">
-          <span>上下文</span>
+          <span>{copy.context}</span>
           <span className="gtl-model-subtle" title={lastTurn.model}>
             {lastTurn.model}
           </span>
@@ -93,7 +100,7 @@ export function ContextBreakdown({
         <span className="gtl-ratio-text" data-severity={severity}>
           {effectiveLimit
             ? `${formatTokens(turnTotal)} / ${formatTokens(effectiveLimit)} · ${formatPercent(usageRatio ?? 0)}`
-            : `${formatTokens(turnTotal)} tok`}
+            : `${formatTokens(turnTotal)} ${copy.tokens}`}
         </span>
       </div>
 
@@ -102,7 +109,7 @@ export function ContextBreakdown({
         data-hovering={hovered !== null}
         onMouseLeave={() => setHovered(null)}
         role="img"
-        aria-label={`Input ${formatExactTokens(lastTurn.inputTokens)}, Thinking ${formatExactTokens(lastTurn.thinkingTokens)}, Output ${formatExactTokens(lastTurn.outputTokens)}`}
+        aria-label={segmentSummary}
       >
         {segments.map((seg) =>
           seg.tokens > 0 ? (
@@ -125,7 +132,7 @@ export function ContextBreakdown({
               <span>{activeSegment.label}</span>
             </span>
             <span className="gtl-hover-readout-right">
-              {formatExactTokens(activeSegment.tokens)} tok · {formatPercent(activeSegment.shareOfTurn)}
+              {formatExactTokens(activeSegment.tokens)} {copy.tokens} · {formatPercent(activeSegment.shareOfTurn)}
             </span>
           </div>
         ) : (

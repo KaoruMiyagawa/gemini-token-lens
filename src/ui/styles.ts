@@ -582,17 +582,10 @@ export const WIDGET_STYLES = /* css */ `
 
 .gtl-top-popover-slot {
   flex-shrink: 0;
-  max-height: min(320px, calc(100% - 52px));
+  max-height: min(320px, calc(var(--gtl-card-max-h, 78vh) - 74px));
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.gtl-top-popover-slot::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
+  scrollbar-width: thin;
 }
 
 .gtl-scope-pill {
@@ -987,8 +980,8 @@ export const WIDGET_STYLES = /* css */ `
   font-variant-numeric: tabular-nums;
 }
 
-.gtl-pace-tag[data-pace="充裕"] { color: var(--gtl-good); }
-.gtl-pace-tag[data-pace="偏快"] { color: var(--gtl-amber); }
+.gtl-pace-tag[data-pace="ample"] { color: var(--gtl-good); }
+.gtl-pace-tag[data-pace="fast"] { color: var(--gtl-amber); }
 
 /* ==========================================================================
    Spring-Expandable Detailed Drawer
@@ -1229,6 +1222,7 @@ export const WIDGET_STYLES = /* css */ `
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  margin-left: auto;
 }
 
 .gtl-icon-btn {
@@ -1333,6 +1327,45 @@ export const WIDGET_STYLES = /* css */ `
   color: var(--gtl-ink);
 }
 
+.gtl-pref-select {
+  max-width: 62%;
+  min-height: 27px;
+  padding: 3px 6px;
+  border: 0.5px solid var(--gtl-hairline);
+  border-radius: 8px;
+  color: var(--gtl-ink);
+  background: var(--gtl-card-solid);
+  font: inherit;
+  cursor: pointer;
+}
+
+.gtl-backup-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--gtl-hairline);
+}
+
+.gtl-backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gtl-backup-actions > button { flex: 1 0 auto; }
+.gtl-backup-actions > button[aria-disabled="true"] { opacity: 0.55; cursor: wait; }
+
+.gtl-backup-status {
+  color: var(--gtl-ink-secondary);
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.gtl-backup-status:empty { margin-top: -6px; }
+.gtl-backup-status[data-error="true"] { color: var(--gtl-danger); }
+
 .gtl-switch {
   appearance: none;
   border: none;
@@ -1386,7 +1419,7 @@ export const WIDGET_STYLES = /* css */ `
   cursor: pointer;
 }
 
-.gtl-reset-pos-btn {
+.gtl-pref-action {
   appearance: none;
   border: none;
   background: var(--gtl-sub-hover);
@@ -1399,7 +1432,7 @@ export const WIDGET_STYLES = /* css */ `
   transition: opacity 150ms ease;
 }
 
-.gtl-reset-pos-btn:hover { opacity: 0.85; }
+.gtl-pref-action:hover:not([aria-disabled="true"]) { opacity: 0.85; }
 
 /* Honest Error Panel */
 .gtl-error-panel {

@@ -1,7 +1,8 @@
 import { errorMessage, GEMINI_ORIGIN, geminiAccountId, geminiConversationId } from '../adapters/GeminiAdapter';
 import {
-  APPEND_USAGE, SAVE_QUOTA, CLAIM_QUOTA_REFRESH, RELEASE_QUOTA_REFRESH, type AppendUsage, type SaveQuota,
-  type ClaimQuotaRefresh, type ReleaseQuotaRefresh, type QuotaRefreshGrant, type StorageWriteResult,
+  APPEND_USAGE, SAVE_QUOTA, IMPORT_USAGE_BACKUP, CLAIM_QUOTA_REFRESH, RELEASE_QUOTA_REFRESH, type AppendUsage, type SaveQuota,
+  type ClaimQuotaRefresh, type ImportUsageBackup, type ReleaseQuotaRefresh, type QuotaRefreshGrant, type StorageWriteResult,
+  type UsageBackupImportResult,
 } from '../background/protocol';
 import type { CaptureStatus, WidgetSnapshot } from '../contracts/usage';
 import { calculateTurnCostUsd } from '../core/pricing';
@@ -71,7 +72,16 @@ const { store, publish } = createWidgetStore(snapshot(Date.now()), async value =
     }
     throw cause;
   }
-}, () => refreshOfficialQuota('manual'));
+}, () => refreshOfficialQuota('manual'), {
+  exportBackup: () => log.exportBackup(),
+  async importBackup(rawJson) {
+    const request: ImportUsageBackup = { type: IMPORT_USAGE_BACKUP, rawJson };
+    const response: UsageBackupImportResult | undefined = await chrome.runtime.sendMessage(request);
+    if (!response?.ok) throw new Error(response?.message ?? 'No response from the storage worker');
+    await refresh();
+    return response.result;
+  },
+});
 
 async function refresh() {
   const revision = ++readRevision;

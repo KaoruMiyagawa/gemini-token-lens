@@ -6,15 +6,18 @@ import {
   formatTokens,
   formatUsd,
 } from '../format';
+import { messages, type WidgetLanguage } from '../i18n';
 
 interface BurnChartProps {
   rolling5h: RollingBurnWindow;
   rolling7d: RollingBurnWindow;
+  lang?: WidgetLanguage;
 }
 
-export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
+export function BurnChart({ rolling5h, rolling7d, lang = 'zh' }: BurnChartProps) {
   const [windowKey, setWindowKey] = useState<'5h' | '7d'>('5h');
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const copy = messages[lang];
 
   const activeWindow = windowKey === '5h' ? rolling5h : rolling7d;
   const buckets = activeWindow.buckets;
@@ -38,7 +41,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
   return (
     <div className="gtl-section">
       <div className="gtl-sec-head">
-        <div className="gtl-text-tabs" role="tablist" aria-label="真实燃烧时间窗口">
+        <div className="gtl-text-tabs" role="tablist" aria-label={copy.burnWindow}>
           <button
             type="button"
             role="tab"
@@ -50,7 +53,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
               setHoveredIndex(null);
             }}
           >
-            5h 燃烧
+            {copy.burn5h}
           </button>
           <button
             type="button"
@@ -63,7 +66,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
               setHoveredIndex(null);
             }}
           >
-            7d 燃烧
+            {copy.burn7d}
           </button>
         </div>
 
@@ -75,6 +78,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
                   hoveredBucket.startTimestamp,
                   hoveredBucket.endTimestamp,
                   activeWindow.windowHours,
+                  lang,
                 )}
               </span>
               {' · '}
@@ -98,7 +102,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           preserveAspectRatio="none"
           role="img"
-          aria-label={`${windowKey} 真实 Token 燃烧趋势`}
+          aria-label={copy.burnTrend(windowKey)}
         >
           {buckets.map((bucket, i) => {
             const cx = i * slotWidth + slotWidth / 2;
@@ -140,6 +144,7 @@ export function BurnChart({ rolling5h, rolling7d }: BurnChartProps) {
                   {formatBucketShortTick(
                     bucket.startTimestamp,
                     activeWindow.windowHours,
+                    lang,
                   )}
                 </text>
               </g>

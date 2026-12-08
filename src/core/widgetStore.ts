@@ -1,16 +1,20 @@
 import type { WidgetSnapshot } from '../contracts/usage';
+import type { BackupMergeResult } from './storage';
 
 export interface WidgetStore {
   getSnapshot(): WidgetSnapshot;
   subscribe(listener: () => void): () => void;
   setSubscriptionMonthlyUsd(value: number | null): Promise<void>;
   refreshQuota?: () => Promise<void>;
+  exportBackup?: () => Promise<string>;
+  importBackup?: (rawJson: string) => Promise<BackupMergeResult>;
 }
 
 export function createWidgetStore(
   initial: WidgetSnapshot,
   setSubscriptionMonthlyUsd: WidgetStore['setSubscriptionMonthlyUsd'],
   refreshQuota?: WidgetStore['refreshQuota'],
+  backup?: Pick<Required<WidgetStore>, 'exportBackup' | 'importBackup'>,
 ) {
   let snapshot = initial;
   const listeners = new Set<() => void>();
@@ -22,6 +26,7 @@ export function createWidgetStore(
     },
     setSubscriptionMonthlyUsd,
     ...(refreshQuota && { refreshQuota }),
+    ...backup,
   };
   return {
     store,

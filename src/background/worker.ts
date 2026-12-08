@@ -2,8 +2,9 @@ import { GEMINI_ORIGIN, errorMessage, geminiConversationId } from '../adapters/G
 import { createUsageLog } from '../core/storage';
 import { appAccount, createQuotaRefreshGate, isQuotaRefreshId } from '../content/quotaRefresh';
 import {
-  APPEND_USAGE, SAVE_QUOTA, CLAIM_QUOTA_REFRESH, RELEASE_QUOTA_REFRESH, type AppendUsage, type SaveQuota,
-  type ClaimQuotaRefresh, type ReleaseQuotaRefresh, type QuotaRefreshGrant, type StorageWriteResult,
+  APPEND_USAGE, SAVE_QUOTA, IMPORT_USAGE_BACKUP, CLAIM_QUOTA_REFRESH, RELEASE_QUOTA_REFRESH, type AppendUsage, type SaveQuota,
+  type ClaimQuotaRefresh, type ImportUsageBackup, type ReleaseQuotaRefresh, type QuotaRefreshGrant, type StorageWriteResult,
+  type UsageBackupImportResult,
 } from './protocol';
 
 const log = createUsageLog(chrome.storage.local);
@@ -22,11 +23,22 @@ async function activeConversations(senderUrl: string | undefined): Promise<Set<s
 }
 
 chrome.runtime.onMessage.addListener((
-  message: AppendUsage | SaveQuota | ClaimQuotaRefresh | ReleaseQuotaRefresh,
+  message: AppendUsage | SaveQuota | ImportUsageBackup | ClaimQuotaRefresh | ReleaseQuotaRefresh,
   sender,
-  respond: (result: StorageWriteResult | QuotaRefreshGrant) => void,
+  respond: (result: StorageWriteResult | UsageBackupImportResult | QuotaRefreshGrant) => void,
 ) => {
   if (sender.id !== chrome.runtime.id || sender.origin !== GEMINI_ORIGIN || sender.frameId !== 0) return;
+  if (message?.type === IMPORT_USAGE_BACKUP) {
+    if (typeof message.rawJson !== 'string') {
+      respond({ ok: false, message: 'Usage backup must be JSON text' });
+      return;
+    }
+    void log.importBackup(message.rawJson).then(
+      result => respond({ ok: true, result }),
+      cause => respond({ ok: false, message: errorMessage(cause) }),
+    );
+    return true;
+  }
   if (message?.type === CLAIM_QUOTA_REFRESH || message?.type === RELEASE_QUOTA_REFRESH) {
     const url = sender.url && URL.parse(sender.url);
     const account = url && appAccount(url);
